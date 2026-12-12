@@ -81,4 +81,4 @@ python tools/ticket_flow.py packet-check --packet /tmp/packet.json --repo-root .
 python tools/ticket_flow.py run resume --state /tmp/issue-13-state.json
 python tools/ticket_flow.py packet-check --packet /tmp/issue-13-packet.json --repo-root . --base main
 ```
-`resume` inspects the existing claim owner (`claim_action: "reused"`), reports the exact `resume_stage` and `next_action`, and blocks if another owner holds the claim.
+`resume` inspects the existing claim owner (`claim_action: "reused"`), reports the exact `resume_stage` and `next_action`, and blocks if another owner holds the claim. See [ticket-flow-handoff](../../patterns/ticket-flow-handoff.md) for the Phase 0 checkpoint evidence and repeatable handoff.
