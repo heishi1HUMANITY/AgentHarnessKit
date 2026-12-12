@@ -1,0 +1,224 @@
+"""Declarative team policy parser, precedence merger, exception validator, and check binder."""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+
+ALLOWED_TOP = frozenset({
+    "version", "scope", "owner", "review_required", "mandatory_checks", "remove_checks", "exceptions",
+})
+ALLOWED_CHECK = frozenset({"id", "min_evidence", "skip_policy"})
+ALLOWED_EXC = frozenset({
+    "id", "check_id", "reason", "approved_by", "expires_on", "allow_min_evidence", "allow_skip_policy",
+})
+EVIDENCE_RANK = {"command": 1, "junit": 2}
+SKIP_RANK = {"allow_partial": 1, "forbid": 2}
+
+
+def _unique_pairs(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("Duplicate JSON key in policy.")
+    return out
+
+
+def _canonical_sha256(obj):
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def parse_policy(raw_bytes):
+    """Parse and strictly validate a versioned team policy JSON document."""
+    text = raw_bytes.decode("utf-8") if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes
+    data = json.loads(text, object_pairs_hook=_unique_pairs)
+    if not isinstance(data, dict):
+        raise ValueError("Policy must be a JSON object.")
+    unknown = sorted(set(data.keys()) - ALLOWED_TOP)
+    if unknown:
+        raise ValueError(f"Unknown policy field(s): {unknown}")
+    if data.get("version") != 1 or type(data.get("version")) is not int:
+        raise ValueError("Policy version must be integer 1.")
+    for req in ("scope", "owner"):
+        if not isinstance(data.get(req), str) or not data[req].strip():
+            raise ValueError(f"Policy '{req}' must be a non-empty string.")
+    if "review_required" in data and type(data["review_required"]) is not bool:
+        raise ValueError("Policy 'review_required' must be a boolean.")
+
+    checks = data.get("mandatory_checks")
+    if not isinstance(checks, list):
+        raise ValueError("Policy 'mandatory_checks' must be a list.")
+    seen_checks = set()
+    norm_checks = []
+    for item in checks:
+        if not isinstance(item, dict):
+            raise ValueError("Each mandatory check must be an object.")
+        if not {"id", "min_evidence"}.issubset(item.keys()) or set(item.keys()) - ALLOWED_CHECK:
+            raise ValueError(f"Invalid mandatory check fields: {item!r}")
+        cid = item["id"]
+        if not isinstance(cid, str) or not cid.strip() or cid in seen_checks:
+            raise ValueError(f"Duplicate or empty check id: {cid!r}")
+        seen_checks.add(cid)
+        if item["min_evidence"] not in EVIDENCE_RANK:
+            raise ValueError(f"Invalid min_evidence: {item['min_evidence']!r}")
+        sp = item.get("skip_policy", "forbid")
+        if sp not in SKIP_RANK:
+            raise ValueError(f"Invalid skip_policy: {sp!r}")
+        norm_checks.append({"id": cid, "min_evidence": item["min_evidence"], "skip_policy": sp})
+
+    remove_checks = data.get("remove_checks", [])
+    if not isinstance(remove_checks, list) or not all(isinstance(x, str) and x.strip() for x in remove_checks):
+        raise ValueError("remove_checks must be a list of non-empty strings.")
+
+    exceptions = data.get("exceptions", [])
+    if not isinstance(exceptions, list):
+        raise ValueError("exceptions must be a list.")
+    seen_exc = set()
+    norm_exc = []
+    for exc in exceptions:
+        if not isinstance(exc, dict):
+            raise ValueError("Each exception must be an object.")
+        req_exc = {"id", "check_id", "reason", "approved_by", "expires_on"}
+        if not req_exc.issubset(exc.keys()) or set(exc.keys()) - ALLOWED_EXC:
+            raise ValueError(f"Invalid exception fields: {exc!r}")
+        eid = exc["id"]
+        if not isinstance(eid, str) or not eid.strip() or eid in seen_exc:
+            raise ValueError(f"Duplicate or empty exception id: {eid!r}")
+        seen_exc.add(eid)
+        for sfield in ("check_id", "reason", "approved_by"):
+            if not isinstance(exc[sfield], str) or not exc[sfield].strip():
+                raise ValueError(f"Exception '{sfield}' must be non-empty.")
+        try:
+            datetime.date.fromisoformat(exc["expires_on"])
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"Invalid expires_on date: {exc.get('expires_on')!r}") from err
+        if "allow_min_evidence" in exc and exc["allow_min_evidence"] not in EVIDENCE_RANK:
+            raise ValueError("Invalid allow_min_evidence.")
+        if "allow_skip_policy" in exc and exc["allow_skip_policy"] not in SKIP_RANK:
+            raise ValueError("Invalid allow_skip_policy.")
+        norm_exc.append(dict(exc))
+
+    return {
+        "version": 1,
+        "scope": data["scope"].strip(),
+        "owner": data["owner"].strip(),
+        "review_required": data.get("review_required", False),
+        "mandatory_checks": norm_checks,
+        "remove_checks": list(remove_checks),
+        "exceptions": norm_exc,
+    }
+
+
+def merge_policies(org_baseline=None, project_overlay=None, as_of=None, require_org_baseline=False):
+    """Merge kit defaults, organization baseline, and project overlay with exception checks."""
+    today = datetime.date.fromisoformat(as_of) if as_of else datetime.date.today()
+    errors = []
+    if require_org_baseline and org_baseline is None:
+        return {
+            "status": "INVALID",
+            "effective_policy": None,
+            "effective_policy_digest": None,
+            "active_exceptions": [],
+            "errors": ["missing_mandatory_policy: organization baseline is required."],
+        }
+    if org_baseline is None and project_overlay is None:
+        return {
+            "status": "INVALID",
+            "effective_policy": None,
+            "effective_policy_digest": None,
+            "active_exceptions": [],
+            "errors": ["At least one policy (org_baseline or project_overlay) is required."],
+        }
+
+    # Check all exceptions for expiry first
+    all_exceptions = []
+    for src, pol in (("org", org_baseline), ("project", project_overlay)):
+        if not pol:
+            continue
+        for exc in pol.get("exceptions", []):
+            exp_date = datetime.date.fromisoformat(exc["expires_on"])
+            if exp_date < today:
+                errors.append(f"expired_exception: {exc['id']} expired on {exc['expires_on']}.")
+            elif src == "project" and org_baseline and exc["approved_by"] != org_baseline["owner"]:
+                errors.append(
+                    f"unapproved_exception: {exc['id']} approved_by '{exc['approved_by']}' != org owner '{org_baseline['owner']}'."
+                )
+            else:
+                all_exceptions.append(exc)
+
+    exc_by_check = {}
+    for exc in all_exceptions:
+        exc_by_check.setdefault(exc["check_id"], []).append(exc)
+
+    merged_checks = {}
+    if org_baseline:
+        for chk in org_baseline["mandatory_checks"]:
+            merged_checks[chk["id"]] = dict(chk)
+
+    if project_overlay:
+        for rem in project_overlay.get("remove_checks", []):
+            if rem in merged_checks:
+                errors.append(f"cannot_delete_org_check: project cannot remove '{rem}'.")
+        for chk in project_overlay["mandatory_checks"]:
+            cid = chk["id"]
+            if cid in merged_checks:
+                base_chk = merged_checks[cid]
+                check_excs = exc_by_check.get(cid, [])
+                if EVIDENCE_RANK[chk["min_evidence"]] < EVIDENCE_RANK[base_chk["min_evidence"]]:
+                    allowed = any(e.get("allow_min_evidence") == chk["min_evidence"] for e in check_excs)
+                    if not allowed:
+                        errors.append(f"conflict_weaken_evidence: '{cid}' cannot weaken {base_chk['min_evidence']} -> {chk['min_evidence']}.")
+                        continue
+                if SKIP_RANK[chk["skip_policy"]] < SKIP_RANK[base_chk["skip_policy"]]:
+                    allowed = any(e.get("allow_skip_policy") == chk["skip_policy"] for e in check_excs)
+                    if not allowed:
+                        errors.append(f"conflict_weaken_skip_policy: '{cid}' cannot weaken {base_chk['skip_policy']} -> {chk['skip_policy']}.")
+                        continue
+                merged_checks[cid] = dict(chk)
+            else:
+                merged_checks[cid] = dict(chk)
+
+    if org_baseline and project_overlay and project_overlay["scope"] != org_baseline["scope"]:
+        scope = f"{org_baseline['scope']}/{project_overlay['scope']}"
+    else:
+        scope = (project_overlay or org_baseline)["scope"]
+
+    effective = {
+        "version": 1,
+        "scope": scope,
+        "owner": (org_baseline or project_overlay)["owner"],
+        "review_required": bool(
+            (org_baseline or {}).get("review_required", False)
+            or (project_overlay or {}).get("review_required", False)
+        ),
+        "mandatory_checks": [merged_checks[k] for k in sorted(merged_checks)],
+        "active_exceptions": [e["id"] for e in all_exceptions],
+    }
+    return {
+        "status": "OK" if not errors else "INVALID",
+        "effective_policy": effective if not errors else None,
+        "effective_policy_digest": _canonical_sha256(effective) if not errors else None,
+        "active_exceptions": all_exceptions,
+        "errors": errors,
+    }
+
+
+def validate_checks_against_policy(checks_config, effective_policy, active_exceptions=None):
+    """Verify checks.json satisfies mandatory_checks and min_evidence rules."""
+    errors = []
+    by_id = {c["id"]: c for c in checks_config.get("checks", []) if isinstance(c, dict) and "id" in c}
+    exc_by_check = {}
+    for exc in (active_exceptions or []):
+        exc_by_check.setdefault(exc["check_id"], []).append(exc)
+
+    for req in effective_policy.get("mandatory_checks", []):
+        cid = req["id"]
+        if cid not in by_id:
+            errors.append(f"missing_mandatory_check:{cid}")
+            continue
+        actual_kind = by_id[cid].get("kind", "command")
+        if EVIDENCE_RANK.get(actual_kind, 0) < EVIDENCE_RANK[req["min_evidence"]]:
+            allowed = any(e.get("allow_min_evidence") == actual_kind for e in exc_by_check.get(cid, []))
+            if not allowed:
+                errors.append(f"weak_evidence:{cid} requires {req['min_evidence']}, got {actual_kind}")
+    return {"valid": len(errors) == 0, "errors": errors}

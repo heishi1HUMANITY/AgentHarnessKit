@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "scope": "ordinary-service",
+  "owner": "platform-security",
+  "review_required": true,
+  "mandatory_checks": [
+    {"id": "unit", "min_evidence": "junit", "skip_policy": "forbid"},
+    {"id": "build", "min_evidence": "command", "skip_policy": "forbid"}
+  ],
+  "exceptions": [
+    {
+      "id": "EXC-001",
+      "check_id": "unit",
+      "reason": "Legacy smoke module migration in progress",
+      "approved_by": "platform-security",
+      "expires_on": "2027-06-30",
+      "allow_min_evidence": "command"
+    }
+  ]
+}
