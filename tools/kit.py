@@ -125,9 +125,12 @@ def inspect_root(root):
         wrapper = names.intersection({"mvnw", "mvnw.cmd"})
         checks["maven-test"] = ["mvnw" if wrapper else "mvn", "test"]
     php_info = discover_php(root, names, stacks, checks, notes)
+    from tools.stack_discovery import discover_stacks
+
+    stack_discovery = discover_stacks(root, names, stacks, nested)
     result = {"root": str(root), "mode": "existing" if names - {".git"} else "empty",
               "stacks": stacks, "nested": nested, "review": [p for p in GUIDES if p in names],
-              "candidates": checks, "notes": notes}
+              "candidates": checks, "notes": notes, "stack_discovery": stack_discovery}
     if php_info is not None:
         result["php"] = php_info
     return result
