@@ -7,10 +7,9 @@ import os
 from pathlib import Path
 import re
 
-from tools.installer import validate_output_path, validate_target_root
+from tools.installer import BUNDLE_DIR, inspect_skill_bundle, validate_output_path, validate_target_root
 
 KIT = Path(__file__).resolve().parents[1]
-BUNDLE_DIR = ".agent-harness/kit"
 DEFAULT_BUNDLE_SKILLS = (
     "project-assessment",
     "verification-gate",
@@ -160,37 +159,5 @@ def apply_skill_bundle(target_root, skills=None, apply=False):
 
 def verify_distributed_bundle(target_root):
     """Verify that a bundled skill layout resolves cleanly from a moved or fresh checkout."""
-    root = Path(target_root).resolve(strict=True)
-    bundle_root = (root / BUNDLE_DIR).resolve()
-    errors = []
-
-    index_path = bundle_root / "INDEX.md"
-    manifest_path = bundle_root / "manifest.json"
-    if not index_path.is_file():
-        errors.append(f"Missing {BUNDLE_DIR}/INDEX.md")
-    if not manifest_path.is_file():
-        errors.append(f"Missing {BUNDLE_DIR}/manifest.json")
-    if errors:
-        return {"valid": False, "errors": errors}
-
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    for skill_name in manifest.get("skills", []):
-        skill_file = bundle_root / "skills" / skill_name / "SKILL.md"
-        if not skill_file.is_file():
-            errors.append(f"Missing bundled skill: {skill_name}")
-        elif f"name: {skill_name}" not in skill_file.read_text(encoding="utf-8"):
-            errors.append(f"Skill frontmatter mismatch: {skill_name}")
-
-    kit_str = str(KIT)
-    for md_file in sorted(bundle_root.rglob("*.md")):
-        text = md_file.read_text(encoding="utf-8")
-        if kit_str in text:
-            errors.append(f"Absolute developer kit path leaked in {md_file.relative_to(root).as_posix()}")
-        for link in re.findall(r"\]\(([^)]+)\)", text):
-            if "://" in link or link.startswith("#"):
-                continue
-            target = (md_file.parent / link.partition("#")[0]).resolve()
-            if not target.is_relative_to(bundle_root) or not target.exists():
-                errors.append(f"Broken bundle link in {md_file.relative_to(root).as_posix()}: {link}")
-
-    return {"valid": len(errors) == 0, "errors": errors}
+    res = inspect_skill_bundle(target_root, kit_root=KIT)
+    return {"valid": res["valid"], "errors": res["errors"]}

@@ -13,6 +13,7 @@ from tools.installer import (
     validate_output_path,
     validate_target_root,
 )
+from tools.skill_bundle import verify_distributed_bundle
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -126,3 +127,85 @@ class InstallerConfinementTests(unittest.TestCase):
         invoke_kit("apply", proj, "--plan", plan_path)
         self.assertEqual((proj / "AGENTS.md").read_text(encoding="utf-8"), "new guide after plan\n")
         self.assertFalse((proj / "ran.txt").exists())
+
+    def test_interrupted_gate_write_alongside_bundle_recovers_and_retries_cleanly(self):
+        proj = self._make_dir("proj-bundle-rec-")
+        (proj / "package.json").write_text(
+            json.dumps({"scripts": {"test": "echo SHOULD_NOT_RUN > ran.txt"}}),
+            encoding="utf-8",
+        )
+        (proj / "package-lock.json").write_text("{}", encoding="utf-8")
+
+        # Install skill bundle first
+        invoke_kit("bundle", proj, "--skill", "verification-gate", "--apply")
+        agents_before = (proj / "AGENTS.md").read_bytes()
+        index_before = (proj / ".agent-harness/kit/INDEX.md").read_bytes()
+
+        plan_dir = self._make_dir("plans-bundle-rec-")
+        plan_path = plan_dir / "plan.json"
+        invoke_kit("plan", proj, "--check", "node-test", "--plan-out", plan_path)
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan_data["preserved_paths"], [".agent-harness/kit", "AGENTS.md"])
+
+        files = {
+            ".agent-harness/checks.json": json.dumps({"version": 1, "checks": plan_data["checks"]}, indent=2) + "\n",
+            ".agent-harness/verify.py": (KIT / "templates/verify.py").read_text(encoding="utf-8"),
+        }
+
+        # 1. Interrupted write (checks.json written, verify.py failed)
+        partial = install_staged(proj, files, fail_after=1)
+        self.assertTrue(partial["incomplete"])
+        self.assertEqual(partial["added"], [".agent-harness/checks.json"])
+        self.assertEqual(partial["preserved"], [".agent-harness/kit", "AGENTS.md"])
+
+        # Interrupted state is detected across status, diagnose, plan, and apply
+        st_inc = json.loads(invoke_kit("status", proj).stdout)
+        self.assertTrue(st_inc["incomplete_install"])
+        self.assertEqual(st_inc["adoption_mode"], "incomplete")
+        self.assertEqual(json.loads(invoke_kit("diagnose", proj).stdout)["status"], "INCOMPLETE")
+        invoke_kit("plan", proj, "--check", "node-test", code=1)
+        invoke_kit("apply", proj, "--plan", plan_path, code=1)
+
+        # Recover preview & apply with --plan removes checks.json while preserving kit/ and AGENTS.md
+        preview = json.loads(invoke_kit("recover", proj, "--plan", plan_path).stdout)
+        self.assertFalse(preview["mutated"])
+        self.assertEqual(preview["would_remove"], [".agent-harness/checks.json"])
+        self.assertIn(".agent-harness/kit", preview["preserved"])
+        self.assertIn("AGENTS.md", preview["preserved"])
+
+        recovered = json.loads(invoke_kit("recover", proj, "--plan", plan_path, "--apply").stdout)
+        self.assertTrue(recovered["mutated"])
+        self.assertEqual(recovered["removed"], [".agent-harness/checks.json"])
+        self.assertIn(".agent-harness/kit", recovered["preserved"])
+        self.assertFalse((proj / ".agent-harness/checks.json").exists())
+        self.assertEqual((proj / "AGENTS.md").read_bytes(), agents_before)
+        self.assertEqual((proj / ".agent-harness/kit/INDEX.md").read_bytes(), index_before)
+        self.assertTrue(verify_distributed_bundle(proj)["valid"])
+
+        # Original plan retries cleanly immediately after recover
+        invoke_kit("apply", proj, "--plan", plan_path)
+        self.assertTrue((proj / ".agent-harness/checks.json").is_file())
+        self.assertTrue((proj / ".agent-harness/verify.py").is_file())
+        self.assertTrue(verify_distributed_bundle(proj)["valid"])
+
+        # 2. Recover without --plan after interrupted write also unblocks fresh plan + apply
+        proj2 = self._make_dir("proj-bundle-rec-noplan-")
+        (proj2 / "package.json").write_text(json.dumps({"scripts": {"test": "echo NO"}}), encoding="utf-8")
+        (proj2 / "package-lock.json").write_text("{}", encoding="utf-8")
+        invoke_kit("bundle", proj2, "--skill", "verification-gate", "--apply")
+        partial2 = install_staged(proj2, files, fail_after=1)
+        self.assertTrue(partial2["incomplete"])
+
+        rec2 = json.loads(invoke_kit("recover", proj2, "--apply").stdout)
+        self.assertTrue(rec2["mutated"])
+        self.assertEqual(rec2["removed"], [".agent-harness/checks.json"])
+        self.assertIn(".agent-harness/kit", rec2["preserved"])
+        self.assertTrue(verify_distributed_bundle(proj2)["valid"])
+
+        plan2 = plan_dir / "plan2.json"
+        invoke_kit("plan", proj2, "--check", "node-test", "--plan-out", plan2)
+        invoke_kit("apply", proj2, "--plan", plan2)
+        self.assertTrue((proj2 / ".agent-harness/checks.json").is_file())
+        self.assertTrue((proj2 / ".agent-harness/verify.py").is_file())
+        self.assertTrue(verify_distributed_bundle(proj2)["valid"])
+        self.assertFalse((proj2 / "ran.txt").exists())

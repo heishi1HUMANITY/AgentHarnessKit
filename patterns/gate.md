@@ -36,13 +36,14 @@ If the process is interrupted, never use a previous receipt. A command may silen
 
 - `UNINITIALIZED` → `ASSESSED` → `PLANNED` → `APPLIED` → `VERIFIED` → `READY`.
 - An empty scaffold (`checks: []`) stays `APPLIED` (`explicit_scaffold: true`) and cannot become `VERIFIED` or `READY`.
-- Missing `verify.py` or malformed `checks.json` sets `incomplete_install: true` and downgrades below `APPLIED`.
-- Stale plans, changed mandatory checks, absent/non-`PASS` receipts, or missing policy approvals (when required) downgrade readiness with explicit `invalidation_reasons`.
+- A valid skill-bundle-only install (`.agent-harness/kit/` without gate files) reports `adoption_mode: "bundle_only"`, `bundle_only: true`, `skill_bundle_installed: true`, `bundle_status: "valid"`, and `incomplete_install: false`, while keeping `READY` unreachable until verification checks are installed, configured, and executed.
+- Missing `verify.py`, malformed `checks.json`, an invalid `.agent-harness/kit/` without a gate, or unexpected `.agent-harness/` entries set `incomplete_install: true` and downgrade below `APPLIED`.
+- Stale plans, changed mandatory checks, absent/non-`PASS` receipts, invalid coexisting skill bundles (`adoption_mode: "gate_with_invalid_bundle"`), or missing policy approvals (when required) downgrade readiness with explicit `invalidation_reasons`.
 - `explore_lifecycle_invariants` checks this finite synthetic state space; it complements, and does not replace, real project verification.
 
 ## Diagnostics and non-destructive upgrades
 
-Run `python tools/kit.py diagnose <target>` (read-only) to inspect installed `.agent-harness` assets, detect outdated templates vs manually edited files, and surface missing policy checks. Use `upgrade-plan --plan-out <plan.json>` and `upgrade --plan <plan.json> --apply` ([maintenance.py](../tools/maintenance.py)) to upgrade safely while retaining custom project checks; plain `apply` continues to refuse existing `.agent-harness` directories.
+Run `python tools/kit.py diagnose <target>` (read-only) to inspect installed `.agent-harness` assets, distinguish valid bundle-only partial adoption (`BUNDLE_ONLY`) from `INCOMPLETE` installs, detect outdated templates vs manually edited files or broken bundles (`CONFLICT`), and surface missing policy checks. Use `upgrade-plan --plan-out <plan.json>` and `upgrade --plan <plan.json> --apply` ([maintenance.py](../tools/maintenance.py)) to upgrade safely while retaining custom project checks and `.agent-harness/kit/`; `plan` and `apply` permit installing `checks.json` and `verify.py` alongside a valid `.agent-harness/kit/` skill bundle while continuing to refuse existing `checks.json`, `verify.py`, invalid bundles, or unknown `.agent-harness/` entries.
 
 ## Existing CI integration and protected changes
 

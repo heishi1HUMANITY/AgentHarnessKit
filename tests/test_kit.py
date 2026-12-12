@@ -94,6 +94,33 @@ class Project(unittest.TestCase):
         self.assertEqual(self.gate.read_bytes(), b"original")
         self.assertFalse((self.root / "AGENTS.md").exists())
 
+    def test_bundle_only_coexistence_and_checks_json_collision_rejection(self):
+        self.fixture("pyproject.toml", "[project]\nname='demo'\n")
+        self.fixture("tests/test_a.py", "")
+        self.cli("bundle", "--skill", "verification-gate", "--apply")
+        agents_before = (self.root / "AGENTS.md").read_bytes()
+
+        tmp_plan_dir = TemporaryDirectory(prefix="kit-coexist-plan-")
+        self.addCleanup(tmp_plan_dir.cleanup)
+        plan_path = Path(tmp_plan_dir.name) / "plan.json"
+        plan_out = self.cli("plan", "--check", "pytest", "--plan-out", plan_path).stdout
+        self.assertIn("Existing .agent-harness/kit skill bundle preserved.", plan_out)
+        plan_obj = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan_obj["preserved_paths"], [".agent-harness/kit", "AGENTS.md"])
+
+        apply_out = self.cli("apply", "--plan", plan_path).stdout
+        self.assertIn("Existing .agent-harness/kit skill bundle preserved.", apply_out)
+        self.assertEqual((self.root / "AGENTS.md").read_bytes(), agents_before)
+        self.assertTrue((self.gate / "checks.json").is_file())
+        self.assertTrue((self.gate / "verify.py").is_file())
+        self.assertTrue((self.gate / "kit/INDEX.md").is_file())
+
+        # Genuine .agent-harness/checks.json collision (with bundle present) is refused without overwriting
+        self.config.write_bytes(b"team checks")
+        self.cli("plan", "--check", "pytest", code=1)
+        self.cli("apply", "--plan", plan_path, code=1)
+        self.assertEqual(self.config.read_bytes(), b"team checks")
+
     def test_discovery_and_ambiguous_inputs(self):
         for file in ["Cargo.toml", "Cargo.lock", "tests/test_a.py", "pyproject.toml",
                      "go.mod", "app.sln", "pom.xml", "mvnw", "gradlew", "build.gradle"]:
