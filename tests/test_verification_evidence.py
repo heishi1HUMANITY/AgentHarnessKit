@@ -233,6 +233,58 @@ class VerificationEvidenceTests(unittest.TestCase):
         self.assertEqual(by_id["nonzero-pass"]["reason"], "nonzero_exit")
         self.assertEqual(by_id["nonzero-pass"]["tests_executed"], 1)
 
+        # Explicit null skip_policy / require_executed_tests / default_skip_policy rejected (exit 2, NOT_RUN)
+        forbid_pol = policy_dir / "forbid_policy.json"
+        forbid_pol.write_text(
+            json.dumps({"version": 1, "mandatory_ids": ["unit"], "default_skip_policy": "forbid"}),
+            encoding="utf-8",
+        )
+        for bad_check in (
+            {
+                "id": "unit",
+                "argv": ["{python}", "-m", "unittest", "discover", "-s", "tests", "-v"],
+                "kind": "command",
+                "require_executed_tests": True,
+                "skip_policy": None,
+            },
+            {
+                "id": "unit",
+                "argv": ["{python}", "-c", "print('ok')"],
+                "kind": "junit",
+                "report_path": "junit.xml",
+                "skip_policy": None,
+            },
+            {
+                "id": "unit",
+                "argv": ["{python}", "-c", "print('ok')"],
+                "kind": "command",
+                "require_executed_tests": None,
+            },
+        ):
+            (gate / "checks.json").write_text(
+                json.dumps({"version": 2, "scope": "core", "checks": [bad_check]}),
+                encoding="utf-8",
+            )
+            bad_rec = self._run_verify(root, code=2, policy_path=forbid_pol)
+            self.assertEqual(bad_rec["status"], "NOT_RUN", bad_check)
+            self.assertIn("invalid checks.json or policy", bad_rec["reason"])
+
+        (gate / "checks.json").write_text(
+            json.dumps({
+                "version": 2,
+                "scope": "core",
+                "checks": [{"id": "unit", "argv": ["{python}", "-c", "print('ok')"], "kind": "command"}],
+            }),
+            encoding="utf-8",
+        )
+        null_pol = policy_dir / "null_policy.json"
+        null_pol.write_text(
+            json.dumps({"version": 1, "mandatory_ids": ["unit"], "default_skip_policy": None}),
+            encoding="utf-8",
+        )
+        bad_pol_rec = self._run_verify(root, code=2, policy_path=null_pol)
+        self.assertEqual(bad_pol_rec["status"], "NOT_RUN")
+
     def test_verify_template_and_review_gate_parser_parity(self):
         spec = importlib.util.spec_from_file_location("kit_verify_template", KIT / "templates/verify.py")
         tpl_mod = importlib.util.module_from_spec(spec)
@@ -300,3 +352,23 @@ class VerificationEvidenceTests(unittest.TestCase):
                         evaluate_command_test_result(rc, sample, skip_policy=sp),
                         (rc, sp, sample),
                     )
+
+        # Validation parity: invalid skip_policy and non-bool require_executed_tests raise ValueError in both modules
+        for bad_sp in (None, "", "ignore", True):
+            with self.assertRaises(ValueError):
+                tpl_mod._evaluate_command_test_result(0, "ℹ tests 1\nℹ pass 1\n", skip_policy=bad_sp)
+            with self.assertRaises(ValueError):
+                evaluate_command_test_result(0, "ℹ tests 1\nℹ pass 1\n", skip_policy=bad_sp)
+        for bad_req in (None, "true", 1):
+            with self.assertRaises(ValueError):
+                tpl_mod._evaluate_command_test_result(0, "ℹ tests 1\nℹ pass 1\n", require_executed_tests=bad_req)
+            with self.assertRaises(ValueError):
+                evaluate_command_test_result(0, "ℹ tests 1\nℹ pass 1\n", require_executed_tests=bad_req)
+
+        tmp_junit_dir = Path(mkdtemp(prefix="kit-junit-sp-"))
+        self.addCleanup(shutil.rmtree, tmp_junit_dir, ignore_errors=True)
+        jpath = tmp_junit_dir / "junit.xml"
+        jpath.write_text('<testsuite><testcase classname="A" name="t1"/></testsuite>', encoding="utf-8")
+        for bad_sp in (None, "", "ignore"):
+            with self.assertRaises(ValueError):
+                tpl_mod._inspect_junit(jpath, None, bad_sp)

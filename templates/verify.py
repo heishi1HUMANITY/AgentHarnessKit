@@ -62,11 +62,9 @@ def load_checks(raw):
             rp = check.get("report_path")
             if not isinstance(rp, str) or not rp.strip():
                 raise ValueError("junit check requires non-empty report_path")
-        sp = check.get("skip_policy")
-        if sp is not None and sp not in ("forbid", "allow_partial"):
+        if "skip_policy" in check and check["skip_policy"] not in ("forbid", "allow_partial"):
             raise ValueError("skip_policy must be 'forbid' or 'allow_partial'")
-        ret_flag = check.get("require_executed_tests")
-        if ret_flag is not None and type(ret_flag) is not bool:
+        if "require_executed_tests" in check and type(check["require_executed_tests"]) is not bool:
             raise ValueError("require_executed_tests must be a boolean")
     return scope, checks
 
@@ -121,6 +119,8 @@ def _file_sig(path):
 
 
 def _inspect_junit(report_path, pre_sig, skip_policy):
+    if skip_policy not in ("forbid", "allow_partial"):
+        raise ValueError(f"Unsupported skip_policy: {skip_policy}")
     if not report_path.is_file():
         return {"status": "NOT_RUN", "reason": "missing_report"}
     cur_sig = _file_sig(report_path)
@@ -168,7 +168,7 @@ def _inspect_junit(report_path, pre_sig, skip_policy):
         return {**counts, "status": "FAIL", "reason": "all_tests_skipped"}
     if failed + errored > 0:
         return {**counts, "status": "FAIL", "reason": "test_failures"}
-    if skipped > 0 and skip_policy == "forbid":
+    if skipped > 0 and skip_policy != "allow_partial":
         return {**counts, "status": "FAIL", "reason": "skipped_tests_forbidden"}
     return {**counts, "status": "PASS"}
 
@@ -731,6 +731,10 @@ def _parse_command_test_output(output):
 
 
 def _evaluate_command_test_result(returncode, output, *, skip_policy="forbid", require_executed_tests=True):
+    if skip_policy not in ("forbid", "allow_partial"):
+        raise ValueError(f"Unsupported skip_policy: {skip_policy}")
+    if type(require_executed_tests) is not bool:
+        raise ValueError("require_executed_tests must be a boolean.")
     if not require_executed_tests:
         if returncode == 0:
             return {"status": "PASS"}
@@ -777,7 +781,7 @@ def _evaluate_command_test_result(returncode, output, *, skip_policy="forbid", r
         return {**meta, "status": "FAIL", "reason": "all_tests_skipped"}
     if executed == 0:
         return {**meta, "status": "FAIL", "reason": "zero_tests_executed"}
-    if skipped > 0 and skip_policy == "forbid":
+    if skipped > 0 and skip_policy != "allow_partial":
         return {**meta, "status": "FAIL", "reason": "skipped_tests_forbidden"}
     return {**meta, "status": "PASS"}
 
@@ -855,7 +859,8 @@ def main(cli_args=None):
             else:
                 proc = subprocess.run(argv, cwd=ROOT, stdout=sys.stderr, stdin=subprocess.DEVNULL)
             if require_tests:
-                sp = check.get("skip_policy", default_skip_policy)
+                raw_sp = check.get("skip_policy")
+                sp = default_skip_policy if raw_sp is None else raw_sp
                 ev = _evaluate_command_test_result(
                     proc.returncode,
                     combined_output,
@@ -866,7 +871,8 @@ def main(cli_args=None):
             elif proc.returncode != 0:
                 row = {"id": key, "kind": kind, "status": "FAIL", "exit": proc.returncode}
             elif kind == "junit":
-                sp = check.get("skip_policy", default_skip_policy)
+                raw_sp = check.get("skip_policy")
+                sp = default_skip_policy if raw_sp is None else raw_sp
                 j_res = _inspect_junit(report_path, pre_sig, sp)
                 row = {"id": key, "kind": kind, "exit": proc.returncode, **j_res}
             else:

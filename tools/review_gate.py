@@ -610,7 +610,7 @@ def evaluate_command_test_result(returncode, output, *, skip_policy="forbid", re
         return {**meta, "status": "FAIL", "reason": "all_tests_skipped"}
     if executed == 0:
         return {**meta, "status": "FAIL", "reason": "zero_tests_executed"}
-    if skipped > 0 and skip_policy == "forbid":
+    if skipped > 0 and skip_policy != "allow_partial":
         return {**meta, "status": "FAIL", "reason": "skipped_tests_forbidden"}
     return {**meta, "status": "PASS"}
 
