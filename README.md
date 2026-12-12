@@ -36,6 +36,7 @@ python tools/ticket_flow.py deliver preflight --repo-root . --base main
 - **次に着手できる Issue を選ぶ**: `next` は設定されたフェーズ順・優先度・残余パス長・下流件数で 1 件を選びます（トラッキング親・作業中・オープン PR あり・未完了ブロッカーありは除外）。
 - **途中のセッションから再開する**: `python tools/ticket_flow.py run resume --state <state.json>` で既存の claim を二重取得せずに再開位置を確認できます。
 - **読み取り専用のレビューパケット**: `packet` / `packet-check` は差分・未追跡ファイル・検証結果をまとめ、秘密情報と実装者の判定を除外し、入力変更時の陳腐化を検出します。
+- **引き継ぎとチェックポイント証拠**: [ticket-flow-handoff](patterns/ticket-flow-handoff.md) に新規セッション向けの再現手順と Phase 0 の検証記録をまとめています。
 
 ## 1分で試す
 
