@@ -16,6 +16,7 @@ FOLDER = ".agent-harness"
 LOCKFILES = ("pnpm-lock.yaml", "yarn.lock", "package-lock.json", "bun.lock", "bun.lockb", "Cargo.lock")
 MARKERS = {
     "Node": ("package.json",),
+    "PHP": ("composer.json", "phpunit.xml", "phpunit.xml.dist", "pest.php"),
     "Python": ("pyproject.toml", "requirements.txt", "setup.cfg", "pytest.ini"),
     "Rust": ("Cargo.toml",),
     "JVM / Maven": ("pom.xml",),
@@ -25,6 +26,9 @@ MARKERS = {
 }
 GUIDES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".github", ".gitlab-ci.yml",
           "azure-pipelines.yml", "Jenkinsfile", "Makefile", "justfile", "scripts", FOLDER)
+
+
+from tools.php_discovery import discover_php
 
 
 def regular(path):
@@ -117,9 +121,13 @@ def inspect_root(root):
     if "JVM / Maven" in stacks:
         wrapper = names.intersection({"mvnw", "mvnw.cmd"})
         checks["maven-test"] = ["mvnw" if wrapper else "mvn", "test"]
-    return {"root": str(root), "mode": "existing" if names - {".git"} else "empty",
-            "stacks": stacks, "nested": nested, "review": [p for p in GUIDES if p in names],
-            "candidates": checks, "notes": notes}
+    php_info = discover_php(root, names, stacks, checks, notes)
+    result = {"root": str(root), "mode": "existing" if names - {".git"} else "empty",
+              "stacks": stacks, "nested": nested, "review": [p for p in GUIDES if p in names],
+              "candidates": checks, "notes": notes}
+    if php_info is not None:
+        result["php"] = php_info
+    return result
 
 
 def render(root, inventory, requested):
