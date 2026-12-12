@@ -53,21 +53,23 @@ def validate_output_path(root, rel_path):
     if not isinstance(rel_path, str) or not rel_path or "\0" in rel_path:
         raise ValueError(f"Invalid output path: {rel_path!r}")
     p = Path(rel_path)
-    if p.is_absolute() or ".." in p.parts:
+    if p.is_absolute() or p.drive or p.root or ".." in p.parts:
         raise ValueError(f"Output path escapes target root: {rel_path}")
-    cur = root
+    resolved_root = Path(root).resolve(strict=True)
+    cur = resolved_root
     for part in p.parts:
         cur = cur / part
         if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
             raise ValueError(f"Refusing symlink or reparse point in output path: {rel_path}")
-    resolved = (root / p).resolve()
-    if resolved == root or not resolved.is_relative_to(root):
+    resolved = (resolved_root / p).resolve()
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
         raise ValueError(f"Resolved output path escapes target root: {rel_path}")
-    return root / p
+    return resolved_root / p
 
 
 def install_staged(root, files, fail_after=None):
     """Validate all paths and conflicts first, then write files and report exact outcomes."""
+    root = Path(root).resolve(strict=True)
     validated = [(name, validate_output_path(root, name), contents) for name, contents in files.items()]
 
     # Recheck conflicts immediately before any mutation
@@ -113,6 +115,7 @@ def _sha256_file(path):
 
 def recover_partial_install(root, plan_data=None, apply=False):
     """Safely inspect or remove only proven kit-owned partial install artifacts."""
+    root = Path(root).resolve(strict=True)
     harness_dir = root / FOLDER
     tpl_verify_sha = hashlib.sha256((KIT / "templates/verify.py").read_bytes()).hexdigest()
     tpl_agents_sha = hashlib.sha256((KIT / "templates/AGENTS.md").read_bytes()).hexdigest()
