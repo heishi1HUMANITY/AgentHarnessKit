@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 
-from tools.installer import validate_output_path, validate_target_root
+from tools.installer import BUNDLE_DIR, inspect_harness_layout, validate_output_path, validate_target_root
 from tools.kit import FOLDER, compute_input_snapshot, inspect_root, regular
 
 KIT = Path(__file__).resolve().parents[1]
@@ -36,6 +36,16 @@ def _harness_snapshot(root):
     for fname in ("checks.json", "verify.py"):
         p = root / FOLDER / fname
         snap[f"{FOLDER}/{fname}"] = _sha256_bytes(p.read_bytes()) if regular(p) else None
+    layout = inspect_harness_layout(root, kit_root=KIT)
+    snap[BUNDLE_DIR] = (
+        None
+        if layout["bundle_status"] == "absent"
+        else _canonical_sha256({
+            "bundle_status": layout["bundle_status"],
+            "bundle_skills": layout["bundle_skills"],
+            "bundle_errors": layout["bundle_errors"],
+        })
+    )
     return snap
 
 
@@ -53,9 +63,13 @@ def diagnose_harness(root, policy=None):
     else:
         guidance_status = "absent"
 
-    if not os.path.lexists(harness_dir):
+    layout = inspect_harness_layout(target, kit_root=KIT)
+    if not layout["exists"]:
         return {
             "status": "NOT_INSTALLED",
+            "adoption_mode": "none",
+            "bundle_status": "absent",
+            "bundle_skills": [],
             "template_status": "missing",
             "configured_checks": [],
             "missing_checks": [],
@@ -66,19 +80,76 @@ def diagnose_harness(root, policy=None):
             "recommendations": ["Run kit.py plan and kit.py apply to install a harness."],
         }
 
+    if layout["bundle_only"]:
+        missing_checks = []
+        if policy:
+            req_ids = [c["id"] for c in policy.get("mandatory_checks", [])]
+            missing_checks = list(req_ids)
+            if missing_checks:
+                issues.append(f"Missing mandatory policy checks: {missing_checks}")
+        if guidance_status == "present_unreferenced":
+            issues.append("AGENTS.md does not reference .agent-harness.")
+            recommendations.append(f"Add a reference to {BUNDLE_DIR}/INDEX.md in AGENTS.md.")
+        recommendations.append(
+            f"Skill bundle ({BUNDLE_DIR}/) is installed without a verification gate. "
+            "Run kit.py plan and kit.py apply to install checks.json and verify.py."
+        )
+        return {
+            "status": "BUNDLE_ONLY",
+            "adoption_mode": "bundle_only",
+            "bundle_status": "valid",
+            "bundle_skills": list(layout["bundle_skills"]),
+            "template_status": "missing",
+            "configured_checks": [],
+            "missing_checks": missing_checks,
+            "obsolete_checks": [],
+            "moved_modules": [],
+            "guidance_status": guidance_status,
+            "issues": issues,
+            "recommendations": recommendations,
+        }
+
     checks_path = harness_dir / "checks.json"
     verify_path = harness_dir / "verify.py"
-    if not harness_dir.is_dir() or not regular(checks_path) or not regular(verify_path):
+    if not layout["is_dir"] or not layout["gate_files_present"]:
+        inc_issues = []
+        inc_recs = []
+        if not layout["is_dir"]:
+            inc_issues.append(f"Invalid {FOLDER} path (not a regular directory).")
+            inc_recs.append(f"Inspect or move {FOLDER} before installing.")
+        else:
+            if layout["has_gate_files"]:
+                inc_issues.append("Incomplete .agent-harness installation (missing checks.json or verify.py).")
+                if layout["bundle_valid"]:
+                    inc_recs.append(
+                        f"Run kit.py recover to remove incomplete gate files while preserving {BUNDLE_DIR}/, "
+                        "then retry kit.py plan and kit.py apply."
+                    )
+                else:
+                    inc_recs.append("Run kit.py recover or repair missing files before upgrading.")
+            if layout["bundle_status"] == "invalid":
+                detail = "; ".join(layout["bundle_errors"])
+                inc_issues.append(f"Invalid skill bundle in {BUNDLE_DIR}/: {detail}")
+                inc_recs.append(f"Repair or re-run kit.py bundle --apply to restore {BUNDLE_DIR}/.")
+            if layout["unknown_entries"]:
+                inc_issues.append(f"Unexpected entries in {FOLDER}/: {', '.join(layout['unknown_entries'])}.")
+                inc_recs.append(f"Inspect unexpected entries in {FOLDER}/ before installing the verification gate.")
+            if not inc_issues:
+                inc_issues.append("Incomplete .agent-harness installation (missing checks.json or verify.py).")
+                inc_recs.append("Run kit.py recover or repair missing files before upgrading.")
         return {
             "status": "INCOMPLETE",
-            "template_status": "missing" if not regular(verify_path) else "present",
+            "adoption_mode": "incomplete",
+            "bundle_status": layout["bundle_status"],
+            "bundle_skills": list(layout["bundle_skills"]),
+            "template_status": "missing" if not layout["verify_regular"] else "present",
             "configured_checks": [],
             "missing_checks": [],
             "obsolete_checks": [],
             "moved_modules": [],
             "guidance_status": guidance_status,
-            "issues": ["Incomplete .agent-harness installation (missing checks.json or verify.py)."],
-            "recommendations": ["Run kit.py recover or repair missing files before upgrading."],
+            "issues": inc_issues,
+            "recommendations": inc_recs,
         }
 
     try:
@@ -86,16 +157,24 @@ def diagnose_harness(root, policy=None):
         if not isinstance(cfg, dict) or cfg.get("version") not in (1, 2) or not isinstance(cfg.get("checks"), list):
             raise ValueError("invalid checks.json")
     except (OSError, ValueError):
+        bad_issues = ["Invalid checks.json configuration."]
+        bad_recs = ["Fix or recover checks.json before running verify.py."]
+        if layout["bundle_status"] == "invalid":
+            bad_issues.append(f"Invalid skill bundle in {BUNDLE_DIR}/: {'; '.join(layout['bundle_errors'])}")
+            bad_recs.append(f"Repair or re-run kit.py bundle --apply to restore {BUNDLE_DIR}/.")
         return {
             "status": "INCOMPLETE",
+            "adoption_mode": "incomplete",
+            "bundle_status": layout["bundle_status"],
+            "bundle_skills": list(layout["bundle_skills"]),
             "template_status": "present",
             "configured_checks": [],
             "missing_checks": [],
             "obsolete_checks": [],
             "moved_modules": [],
             "guidance_status": guidance_status,
-            "issues": ["Invalid checks.json configuration."],
-            "recommendations": ["Fix or recover checks.json before running verify.py."],
+            "issues": bad_issues,
+            "recommendations": bad_recs,
         }
 
     tpl_bytes = (KIT / "templates/verify.py").read_bytes()
@@ -140,7 +219,16 @@ def diagnose_harness(root, policy=None):
         issues.append("AGENTS.md does not reference .agent-harness.")
         recommendations.append("Add a reference to .agent-harness/verify.py in AGENTS.md.")
 
-    if template_status == "manually_edited":
+    if layout["bundle_status"] == "invalid":
+        issues.append(f"Invalid skill bundle in {BUNDLE_DIR}/: {'; '.join(layout['bundle_errors'])}")
+        recommendations.append(f"Repair or re-run kit.py bundle --apply to restore {BUNDLE_DIR}/.")
+        adoption_mode = "gate_with_invalid_bundle"
+    elif layout["bundle_valid"]:
+        adoption_mode = "gate_and_bundle"
+    else:
+        adoption_mode = "gate_only"
+
+    if template_status == "manually_edited" or layout["bundle_status"] == "invalid":
         status = "CONFLICT"
     elif template_status == "outdated_known" or cfg.get("version") == 1 or missing_checks or obsolete:
         status = "OUTDATED"
@@ -149,6 +237,9 @@ def diagnose_harness(root, policy=None):
 
     return {
         "status": status,
+        "adoption_mode": adoption_mode,
+        "bundle_status": layout["bundle_status"],
+        "bundle_skills": list(layout["bundle_skills"]),
         "template_status": template_status,
         "config_version": cfg["version"],
         "configured_checks": configured,
@@ -165,12 +256,19 @@ def plan_upgrade(root, policy=None, policy_digest=None):
     """Build a non-destructive reviewed upgrade plan without mutating target."""
     target = validate_target_root(root, kit_root=KIT)
     diag = diagnose_harness(target, policy=policy)
+    if diag["status"] == "BUNDLE_ONLY":
+        raise ValueError(
+            "Cannot plan verification-gate upgrade for a bundle-only installation (BUNDLE_ONLY). "
+            "Run kit.py plan and kit.py apply to install checks.json and verify.py first."
+        )
     if diag["status"] in ("NOT_INSTALLED", "INCOMPLETE"):
         raise ValueError(f"Cannot plan upgrade when harness status is {diag['status']}.")
 
     conflicts = []
     if diag["template_status"] == "manually_edited":
         conflicts.append(".agent-harness/verify.py")
+    if diag["bundle_status"] == "invalid":
+        conflicts.append(BUNDLE_DIR)
 
     checks_path = target / FOLDER / "checks.json"
     cfg = json.loads(checks_path.read_text(encoding="utf-8"))

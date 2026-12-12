@@ -28,7 +28,14 @@ GUIDES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".github", ".gitlab-ci.ym
           "azure-pipelines.yml", "Jenkinsfile", "Makefile", "justfile", "scripts", FOLDER)
 
 
-from tools.installer import install_staged, recover_partial_install, validate_target_root
+from tools.installer import (
+    BUNDLE_DIR,
+    _is_reparse_or_symlink,
+    inspect_harness_layout,
+    install_staged,
+    recover_partial_install,
+    validate_target_root,
+)
 from tools.php_discovery import discover_php
 from tools.policy import merge_policies, parse_policy
 from tools.skill_bundle import apply_skill_bundle
@@ -137,8 +144,9 @@ def inspect_root(root):
 
 
 def render(root, inventory, requested):
-    if os.path.lexists(root / FOLDER):
-        raise ValueError(f"{FOLDER} already exists. Inspect it in place. No changes made.")
+    layout = inspect_harness_layout(root, kit_root=KIT)
+    if not layout["can_install_gate"]:
+        raise ValueError(layout["install_conflict_reason"])
     candidates = inventory["candidates"]
     if len(set(requested)) != len(requested) or set(requested) - candidates.keys():
         raise ValueError("Unknown or duplicate --check. Choose IDs from assess.")
@@ -198,6 +206,8 @@ def compute_input_snapshot(root):
             snapshot[name] = None
         elif regular(path):
             snapshot[name] = _sha256_bytes(path.read_bytes())
+        elif _is_reparse_or_symlink(path):
+            snapshot[name] = "OTHER"
         elif path.is_dir():
             snapshot[name] = "DIR"
         else:
@@ -212,7 +222,12 @@ def build_plan_artifact(root, inventory, requested, scaffold_only=False, policy_
     if not scaffold_only and not requested:
         raise ValueError("Select at least one --check or pass --scaffold-only.")
     files = render(root, inventory, requested)
+    layout = inspect_harness_layout(root, kit_root=KIT)
     checks = [{"id": key, "argv": inventory["candidates"][key]} for key in requested]
+    preserved_paths = sorted(
+        (["AGENTS.md"] if "AGENTS.md" not in files else [])
+        + ([BUNDLE_DIR] if layout["bundle_only"] else [])
+    )
     body = {
         "version": 1,
         "kit_version": KIT_VERSION,
@@ -222,7 +237,7 @@ def build_plan_artifact(root, inventory, requested, scaffold_only=False, policy_
         "checks": checks,
         "scaffold_only": bool(scaffold_only),
         "outputs": {name: _sha256_bytes(contents.encode("utf-8")) for name, contents in sorted(files.items())},
-        "preserved_paths": ["AGENTS.md"] if "AGENTS.md" not in files else [],
+        "preserved_paths": preserved_paths,
     }
     if policy_digest is not None:
         body["policy_digest"] = policy_digest
@@ -267,12 +282,19 @@ def verify_plan_and_render(root, plan_data, policy_digest=None):
     requested = [c["id"] for c in checks]
     live_inventory = inspect_root(root)
     files = render(root, live_inventory, requested)
+    live_layout = inspect_harness_layout(root, kit_root=KIT)
     live_checks = [{"id": key, "argv": live_inventory["candidates"][key]} for key in requested]
     if live_checks != checks:
         raise ValueError("Resolved check commands changed since the plan was created; re-run plan.")
     live_outputs = {name: _sha256_bytes(contents.encode("utf-8")) for name, contents in sorted(files.items())}
     if live_outputs != plan_data["outputs"]:
         raise ValueError("Rendered outputs differ from the reviewed plan; re-run plan.")
+    live_preserved = sorted(
+        (["AGENTS.md"] if "AGENTS.md" not in files else [])
+        + ([BUNDLE_DIR] if live_layout["bundle_only"] else [])
+    )
+    if live_preserved != plan_data["preserved_paths"]:
+        raise ValueError("Preserved paths differ from the reviewed plan; re-run plan.")
     return files
 
 
@@ -414,6 +436,8 @@ def main():
         print(f"Target: {root}")
         if "AGENTS.md" not in files:
             print("Existing AGENTS.md preserved. Propose a separate link to the gate if needed.")
+        if BUNDLE_DIR in plan_artifact["preserved_paths"]:
+            print(f"Existing {BUNDLE_DIR} skill bundle preserved.")
         if args.scaffold_only:
             print("Scaffold-only plan selected. The generated gate will return NOT_RUN until configured.")
         for name, contents in files.items():
@@ -437,6 +461,8 @@ def main():
         print("Plan integrity verified (human authorization remains separate).")
         if "AGENTS.md" not in files:
             print("Existing AGENTS.md preserved. Propose a separate link to the gate if needed.")
+        if BUNDLE_DIR in plan_data["preserved_paths"]:
+            print(f"Existing {BUNDLE_DIR} skill bundle preserved.")
         install(root, files)
         print("No project commands were executed. Review checks.json before running verify.py.")
 

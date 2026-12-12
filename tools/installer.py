@@ -4,11 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import stat
 
 KIT = Path(__file__).resolve().parents[1]
 FOLDER = ".agent-harness"
+BUNDLE_SUBDIR = "kit"
+BUNDLE_DIR = f"{FOLDER}/{BUNDLE_SUBDIR}"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _is_reparse_or_symlink(path):
@@ -19,6 +23,349 @@ def _is_reparse_or_symlink(path):
         )
     except OSError:
         return False
+
+
+def _is_regular_file(path):
+    try:
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+    except OSError:
+        return False
+
+
+def _is_safe_single_segment(name):
+    if not isinstance(name, str) or not name or "\0" in name:
+        return False
+    if "/" in name or "\\" in name or name in (".", ".."):
+        return False
+    return Path(name).parts == (name,)
+
+
+def _is_canonical_bundle_relpath(rel):
+    if not isinstance(rel, str) or not rel or "\0" in rel or "\\" in rel:
+        return False
+    prefix = f"{BUNDLE_DIR}/"
+    if not rel.startswith(prefix) or rel.endswith("/") or "//" in rel:
+        return False
+    pp = PurePosixPath(rel)
+    if pp.is_absolute() or ".." in pp.parts or "." in pp.parts:
+        return False
+    return pp.as_posix() == rel and len(pp.parts) >= 3
+
+
+def _has_symlink_component(root, rel_posix):
+    cur = root
+    for part in PurePosixPath(rel_posix).parts:
+        cur = cur / part
+        if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
+def _walk_link_components_symlink_free(start_dir, link_path, boundary_dir):
+    """Verify a relative Markdown link has no symlink/reparse components and stays inside boundary_dir."""
+    if not isinstance(link_path, str) or not link_path or "\0" in link_path:
+        return False, None
+    raw = Path(link_path)
+    if raw.is_absolute() or raw.drive or raw.root:
+        return False, None
+    cur = start_dir
+    if _is_reparse_or_symlink(cur):
+        return False, None
+    for part in raw.parts:
+        if part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent
+            if _is_reparse_or_symlink(cur):
+                return False, None
+        else:
+            cur = cur / part
+            if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
+                return False, None
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(boundary_dir) or not resolved.exists() or _is_reparse_or_symlink(resolved):
+        return False, None
+    return True, resolved
+
+
+def inspect_skill_bundle(target_root, kit_root=None):
+    """Read-only validation of .agent-harness/kit/ without following symlinks or raising on corrupt data."""
+    root = Path(target_root).resolve(strict=True)
+    effective_kit = (kit_root or KIT).resolve()
+    harness_dir = root / FOLDER
+    bundle_dir = harness_dir / BUNDLE_SUBDIR
+    errors = []
+
+    if not os.path.lexists(harness_dir):
+        return {"present": False, "valid": False, "skills": [], "errors": [f"Missing {BUNDLE_DIR}"]}
+    if _is_reparse_or_symlink(harness_dir) or not harness_dir.is_dir():
+        return {"present": False, "valid": False, "skills": [], "errors": [f"{FOLDER} is not a regular directory"]}
+    if not os.path.lexists(bundle_dir):
+        return {"present": False, "valid": False, "skills": [], "errors": [f"Missing {BUNDLE_DIR}"]}
+    if _is_reparse_or_symlink(bundle_dir) or not bundle_dir.is_dir():
+        return {"present": True, "valid": False, "skills": [], "errors": [f"{BUNDLE_DIR} must be a regular directory"]}
+
+    bundle_root = bundle_dir.resolve()
+    if not bundle_root.is_relative_to(root):
+        return {"present": True, "valid": False, "skills": [], "errors": [f"{BUNDLE_DIR} escapes target root"]}
+
+    index_path = bundle_root / "INDEX.md"
+    manifest_path = bundle_root / "manifest.json"
+    if not _is_regular_file(index_path):
+        errors.append(f"Missing {BUNDLE_DIR}/INDEX.md")
+    if not _is_regular_file(manifest_path):
+        errors.append(f"Missing {BUNDLE_DIR}/manifest.json")
+    if errors:
+        return {"present": True, "valid": False, "skills": [], "errors": errors}
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return {
+            "present": True,
+            "valid": False,
+            "skills": [],
+            "errors": [f"Invalid {BUNDLE_DIR}/manifest.json: {exc}"],
+        }
+
+    if not isinstance(manifest, dict):
+        return {
+            "present": True,
+            "valid": False,
+            "skills": [],
+            "errors": [f"Invalid {BUNDLE_DIR}/manifest.json: expected JSON object"],
+        }
+    if manifest.get("version") != 1:
+        errors.append(f"Unsupported {BUNDLE_DIR}/manifest.json version: {manifest.get('version')!r}")
+
+    raw_skills = manifest.get("skills")
+    skills = []
+    if not isinstance(raw_skills, list) or not raw_skills:
+        errors.append(f"{BUNDLE_DIR}/manifest.json must declare a non-empty skills list")
+    else:
+        seen_skills = set()
+        for skill_name in raw_skills:
+            if not _is_safe_single_segment(skill_name):
+                errors.append(f"Invalid skill name in manifest: {skill_name!r}")
+            elif skill_name in seen_skills:
+                errors.append(f"Duplicate skill name in manifest: {skill_name}")
+            else:
+                seen_skills.add(skill_name)
+                skills.append(skill_name)
+
+    raw_managed = manifest.get("managed_files")
+    if not isinstance(raw_managed, dict) or not raw_managed:
+        errors.append(f"{BUNDLE_DIR}/manifest.json must declare a non-empty managed_files mapping")
+    else:
+        for rel, digest in sorted(raw_managed.items()):
+            if not _is_canonical_bundle_relpath(rel):
+                errors.append(f"Invalid managed_files path: {rel!r}")
+                continue
+            if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+                errors.append(f"Invalid managed_files digest for {rel}")
+                continue
+            if _has_symlink_component(root, rel):
+                errors.append(f"Symlink or reparse point in managed file path: {rel}")
+                continue
+            target_file = root / PurePosixPath(rel)
+            if not _is_regular_file(target_file) or not target_file.resolve().is_relative_to(bundle_root):
+                errors.append(f"Missing or non-regular managed file: {rel}")
+
+        required_managed = {f"{BUNDLE_DIR}/INDEX.md"} | {
+            f"{BUNDLE_DIR}/skills/{skill_name}/SKILL.md" for skill_name in skills
+        }
+        for req_rel in sorted(required_managed):
+            if req_rel not in raw_managed:
+                errors.append(f"manifest.json managed_files missing required entry: {req_rel}")
+
+    for skill_name in skills:
+        skill_rel = f"{BUNDLE_DIR}/skills/{skill_name}/SKILL.md"
+        skill_file = bundle_root / "skills" / skill_name / "SKILL.md"
+        if _has_symlink_component(root, skill_rel) or not _is_regular_file(skill_file):
+            errors.append(f"Missing bundled skill: {skill_name}")
+        else:
+            try:
+                skill_text = skill_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(f"Unreadable bundled skill {skill_name}: {exc}")
+            else:
+                if f"name: {skill_name}" not in skill_text:
+                    errors.append(f"Skill frontmatter mismatch: {skill_name}")
+
+    md_files = []
+    for cur_dir_str, dirnames, filenames in os.walk(bundle_root, followlinks=False):
+        cur_dir = Path(cur_dir_str)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            dpath = cur_dir / dname
+            if _is_reparse_or_symlink(dpath):
+                errors.append(f"Symlink or reparse point not allowed in bundle: {dpath.relative_to(root).as_posix()}")
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fpath = cur_dir / fname
+            if _is_reparse_or_symlink(fpath) or not _is_regular_file(fpath):
+                errors.append(
+                    f"Non-regular or symlink file not allowed in bundle: {fpath.relative_to(root).as_posix()}"
+                )
+            elif fpath.suffix.lower() == ".md":
+                md_files.append(fpath)
+
+    kit_str = str(effective_kit)
+    kit_posix = effective_kit.as_posix()
+    for md_file in sorted(md_files, key=lambda p: p.relative_to(root).as_posix()):
+        rel_md = md_file.relative_to(root).as_posix()
+        try:
+            text = md_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"Unreadable bundle markdown {rel_md}: {exc}")
+            continue
+        if kit_str in text or kit_posix in text:
+            errors.append(f"Absolute developer kit path leaked in {rel_md}")
+        for link in re.findall(r"\]\(([^)]+)\)", text):
+            if "://" in link or link.startswith("#"):
+                continue
+            link_path = link.partition("#")[0]
+            if not link_path:
+                continue
+            ok, _resolved = _walk_link_components_symlink_free(md_file.parent, link_path, bundle_root)
+            if not ok:
+                errors.append(f"Broken bundle link in {rel_md}: {link}")
+
+    valid = len(errors) == 0
+    return {
+        "present": True,
+        "valid": valid,
+        "skills": skills if valid else [],
+        "errors": errors,
+    }
+
+
+def inspect_harness_layout(target_root, kit_root=None):
+    """Return a single read-only classification of <target>/.agent-harness/ layout."""
+    root = Path(target_root).resolve(strict=True)
+    effective_kit = (kit_root or KIT).resolve()
+    harness_dir = root / FOLDER
+
+    if not os.path.lexists(harness_dir):
+        return {
+            "exists": False,
+            "is_dir": False,
+            "entries": [],
+            "has_checks": False,
+            "has_verify": False,
+            "checks_regular": False,
+            "verify_regular": False,
+            "has_gate_files": False,
+            "gate_files_present": False,
+            "has_bundle": False,
+            "bundle_status": "absent",
+            "bundle_valid": False,
+            "bundle_skills": [],
+            "bundle_errors": [],
+            "unknown_entries": [],
+            "bundle_only": False,
+            "can_install_gate": True,
+            "install_conflict_reason": None,
+        }
+
+    if _is_reparse_or_symlink(harness_dir) or not harness_dir.is_dir():
+        return {
+            "exists": True,
+            "is_dir": False,
+            "entries": [],
+            "has_checks": False,
+            "has_verify": False,
+            "checks_regular": False,
+            "verify_regular": False,
+            "has_gate_files": False,
+            "gate_files_present": False,
+            "has_bundle": False,
+            "bundle_status": "absent",
+            "bundle_valid": False,
+            "bundle_skills": [],
+            "bundle_errors": [],
+            "unknown_entries": [],
+            "bundle_only": False,
+            "can_install_gate": False,
+            "install_conflict_reason": (
+                f"{FOLDER} already exists and is not a regular directory. Inspect it in place. No changes made."
+            ),
+        }
+
+    entries = sorted(p.name for p in harness_dir.iterdir())
+    entry_set = set(entries)
+    has_checks = "checks.json" in entry_set
+    has_verify = "verify.py" in entry_set
+    checks_regular = has_checks and _is_regular_file(harness_dir / "checks.json")
+    verify_regular = has_verify and _is_regular_file(harness_dir / "verify.py")
+    has_gate_files = has_checks or has_verify
+    gate_files_present = checks_regular and verify_regular
+    has_bundle = BUNDLE_SUBDIR in entry_set
+    unknown_entries = sorted(name for name in entries if name not in {"checks.json", "verify.py", BUNDLE_SUBDIR})
+
+    if has_bundle:
+        bundle_info = inspect_skill_bundle(root, kit_root=effective_kit)
+        bundle_valid = bundle_info["valid"]
+        bundle_status = "valid" if bundle_valid else "invalid"
+        bundle_skills = list(bundle_info["skills"])
+        bundle_errors = list(bundle_info["errors"])
+    else:
+        bundle_valid = False
+        bundle_status = "absent"
+        bundle_skills = []
+        bundle_errors = []
+
+    bundle_only = (not has_gate_files) and (not unknown_entries) and bundle_valid
+    can_install_gate = bundle_only
+
+    conflict_reason = None
+    if not can_install_gate:
+        if has_gate_files:
+            present_gate = [name for name in ("checks.json", "verify.py") if name in entry_set]
+            conflict_reason = (
+                f"{FOLDER} already contains verification gate files ({', '.join(present_gate)}). "
+                "Inspect or recover it before retrying."
+            )
+        elif unknown_entries:
+            conflict_reason = (
+                f"{FOLDER} contains unexpected entries ({', '.join(unknown_entries)}). "
+                "Inspect it in place. No changes made."
+            )
+        elif has_bundle and not bundle_valid:
+            detail = "; ".join(bundle_errors) if bundle_errors else "invalid skill bundle"
+            conflict_reason = (
+                f"{BUNDLE_DIR} is not a valid skill bundle ({detail}). Inspect or repair it before retrying."
+            )
+        else:
+            conflict_reason = (
+                f"{FOLDER} already exists (empty directory). Inspect or recover it before retrying."
+            )
+
+    return {
+        "exists": True,
+        "is_dir": True,
+        "entries": entries,
+        "has_checks": has_checks,
+        "has_verify": has_verify,
+        "checks_regular": checks_regular,
+        "verify_regular": verify_regular,
+        "has_gate_files": has_gate_files,
+        "gate_files_present": gate_files_present,
+        "has_bundle": has_bundle,
+        "bundle_status": bundle_status,
+        "bundle_valid": bundle_valid,
+        "bundle_skills": bundle_skills,
+        "bundle_errors": bundle_errors,
+        "unknown_entries": unknown_entries,
+        "bundle_only": bundle_only,
+        "can_install_gate": can_install_gate,
+        "install_conflict_reason": conflict_reason,
+    }
 
 
 def _looks_like_kit_tree(directory):
@@ -73,16 +420,21 @@ def install_staged(root, files, fail_after=None):
     validated = [(name, validate_output_path(root, name), contents) for name, contents in files.items()]
 
     # Recheck conflicts immediately before any mutation
-    if os.path.lexists(root / FOLDER):
-        raise ValueError(f"{FOLDER} already exists. Inspect or recover it before retrying.")
+    layout = inspect_harness_layout(root, kit_root=KIT)
+    if not layout["can_install_gate"]:
+        raise ValueError(layout["install_conflict_reason"])
     for name, dest, _ in validated:
         if os.path.lexists(dest):
             raise ValueError(f"Target path '{name}' already exists (created after planning).")
 
-    preserved = ["AGENTS.md"] if "AGENTS.md" not in files and os.path.lexists(root / "AGENTS.md") else []
+    preserved = sorted(
+        (["AGENTS.md"] if "AGENTS.md" not in files and os.path.lexists(root / "AGENTS.md") else [])
+        + ([BUNDLE_DIR] if layout["bundle_only"] else [])
+    )
     added = []
     try:
-        (root / FOLDER).mkdir()
+        if not layout["exists"]:
+            (root / FOLDER).mkdir()
         for idx, (name, dest, contents) in enumerate(validated):
             if fail_after is not None and idx >= fail_after:
                 raise OSError(f"Simulated write failure at position {idx} ({name})")
@@ -177,7 +529,7 @@ def recover_partial_install(root, plan_data=None, apply=False):
         if target_file.is_file():
             target_file.unlink()
             removed.append(rel)
-    if harness_dir.is_dir() and not any(harness_dir.iterdir()):
+    if not _is_reparse_or_symlink(harness_dir) and harness_dir.is_dir() and not any(harness_dir.iterdir()):
         harness_dir.rmdir()
         removed.append(FOLDER)
 

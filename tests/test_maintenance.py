@@ -147,3 +147,81 @@ class MaintenanceTests(unittest.TestCase):
         up = json.loads(invoke_kit("upgrade", proj, "--policy", pol1, "--plan", uplan_path, "--apply").stdout)
         self.assertEqual(up["status"], "UPGRADED")
         self.assertEqual((proj / "AGENTS.md").read_text(encoding="utf-8"), "# Custom Team Guide\nDo not overwrite.\n")
+
+    def test_bundle_only_diagnose_upgrade_conflict_and_gate_bundle_coexistence(self):
+        # 1. Bundle-only with pre-existing unreferenced AGENTS.md -> BUNDLE_ONLY with kit/INDEX.md recommendation
+        bproj = self._make_dir("m-bundle-only-")
+        (bproj / "AGENTS.md").write_text("# Team Guide\nNo harness reference yet.\n", encoding="utf-8")
+        invoke_kit("bundle", bproj, "--skill", "verification-gate", "--apply")
+
+        bdiag = json.loads(invoke_kit("diagnose", bproj).stdout)
+        self.assertEqual(bdiag["status"], "BUNDLE_ONLY")
+        self.assertEqual(bdiag["adoption_mode"], "bundle_only")
+        self.assertEqual(bdiag["bundle_status"], "valid")
+        self.assertEqual(bdiag["bundle_skills"], ["verification-gate"])
+        self.assertEqual(bdiag["guidance_status"], "present_unreferenced")
+        self.assertTrue(any(".agent-harness/kit/INDEX.md" in rec for rec in bdiag["recommendations"]))
+        self.assertFalse(any("verify.py in AGENTS.md" in rec for rec in bdiag["recommendations"]))
+
+        uerr = invoke_kit("upgrade-plan", bproj, code=1)
+        self.assertIn("BUNDLE_ONLY", uerr.stderr)
+
+        # Unknown entry alongside bundle -> INCOMPLETE
+        (bproj / ".agent-harness/extra.txt").write_text("stray\n", encoding="utf-8")
+        self.assertEqual(json.loads(invoke_kit("diagnose", bproj).stdout)["status"], "INCOMPLETE")
+        (bproj / ".agent-harness/extra.txt").unlink()
+
+        # Corrupt bundle alone -> INCOMPLETE
+        orig_manifest = (bproj / ".agent-harness/kit/manifest.json").read_bytes()
+        (bproj / ".agent-harness/kit/manifest.json").write_text("{", encoding="utf-8")
+        corrupt_diag = json.loads(invoke_kit("diagnose", bproj).stdout)
+        self.assertEqual(corrupt_diag["status"], "INCOMPLETE")
+        self.assertEqual(corrupt_diag["bundle_status"], "invalid")
+        (bproj / ".agent-harness/kit/manifest.json").write_bytes(orig_manifest)
+
+        # 2. Gate + bundle coexistence through diagnose -> upgrade-plan -> upgrade -> ALREADY_CURRENT
+        proj = self._make_dir("m-coexist-")
+        (proj / "pyproject.toml").write_text("[project]\nname='coexist'\n", encoding="utf-8")
+        (proj / "tests").mkdir()
+        (proj / "tests/test_x.py").write_text("", encoding="utf-8")
+        out_dir = self._make_dir("m-coexist-out-")
+        plan_path = out_dir / "plan.json"
+        uplan_path = out_dir / "uplan.json"
+        invoke_kit("plan", proj, "--check", "pytest", "--plan-out", plan_path)
+        invoke_kit("apply", proj, "--plan", plan_path)
+        invoke_kit("bundle", proj, "--skill", "verification-gate", "--apply")
+
+        d1 = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(d1["status"], "OUTDATED")
+        self.assertEqual(d1["adoption_mode"], "gate_and_bundle")
+        self.assertEqual(d1["bundle_status"], "valid")
+
+        invoke_kit("upgrade-plan", proj, "--plan-out", uplan_path)
+        # Corrupting bundle between upgrade-plan and upgrade fails closed on drift
+        saved_manifest = (proj / ".agent-harness/kit/manifest.json").read_bytes()
+        (proj / ".agent-harness/kit/manifest.json").write_text("{broken", encoding="utf-8")
+        invoke_kit("upgrade", proj, "--plan", uplan_path, "--apply", code=1)
+        (proj / ".agent-harness/kit/manifest.json").write_bytes(saved_manifest)
+
+        up = json.loads(invoke_kit("upgrade", proj, "--plan", uplan_path, "--apply").stdout)
+        self.assertEqual(up["status"], "UPGRADED")
+        d2 = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(d2["status"], "CURRENT")
+        self.assertEqual(d2["adoption_mode"], "gate_and_bundle")
+        self.assertEqual(json.loads(invoke_kit("upgrade-plan", proj).stdout)["status"], "ALREADY_CURRENT")
+
+        # 3. Valid v2 gate + invalid bundle -> CONFLICT across diagnose, upgrade-plan, and upgrade --apply
+        (proj / ".agent-harness/kit/manifest.json").write_text("{broken", encoding="utf-8")
+        d3 = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(d3["status"], "CONFLICT")
+        self.assertEqual(d3["adoption_mode"], "gate_with_invalid_bundle")
+        self.assertEqual(d3["bundle_status"], "invalid")
+
+        cplan_path = out_dir / "cplan.json"
+        cplan = json.loads(invoke_kit("upgrade-plan", proj, "--plan-out", cplan_path).stdout)
+        self.assertEqual(cplan["status"], "CONFLICT")
+        self.assertEqual(cplan["conflicts"], [".agent-harness/kit"])
+
+        cup = json.loads(invoke_kit("upgrade", proj, "--plan", cplan_path, "--apply", code=1).stdout)
+        self.assertEqual(cup["status"], "CONFLICT")
+        self.assertFalse(cup["mutated"])

@@ -7,6 +7,13 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from tools.installer import (
+    BUNDLE_DIR,
+    BUNDLE_SUBDIR,
+    _is_reparse_or_symlink,
+    inspect_harness_layout,
+    inspect_skill_bundle,
+)
 from tools.kit import FOLDER, MARKERS, inspect_root, regular
 
 STATES = ("UNINITIALIZED", "ASSESSED", "PLANNED", "APPLIED", "VERIFIED", "READY")
@@ -34,13 +41,42 @@ def compute_target_fingerprint(root):
         entries.append({"path": name, "sha256": digest})
 
     harness_dir = target / FOLDER
-    if harness_dir.is_dir():
-        for item in sorted(harness_dir.iterdir(), key=lambda p: p.name):
-            if regular(item):
-                digest = hashlib.sha256(item.read_bytes()).hexdigest()
-                entries.append({"path": f"{FOLDER}/{item.name}", "sha256": digest})
-    elif os.path.lexists(harness_dir):
-        entries.append({"path": FOLDER, "sha256": "NON_DIR_COLLISION"})
+    if os.path.lexists(harness_dir):
+        if _is_reparse_or_symlink(harness_dir) or not harness_dir.is_dir():
+            entries.append({"path": FOLDER, "sha256": "NON_DIR_COLLISION"})
+        else:
+            entries.append({"path": FOLDER, "sha256": "DIR"})
+            for item in sorted(harness_dir.iterdir(), key=lambda p: p.name):
+                if regular(item):
+                    digest = hashlib.sha256(item.read_bytes()).hexdigest()
+                    entries.append({"path": f"{FOLDER}/{item.name}", "sha256": digest})
+                elif item.name == BUNDLE_SUBDIR:
+                    bundle_info = inspect_skill_bundle(target)
+                    is_real_bundle_dir = not _is_reparse_or_symlink(item) and item.is_dir()
+                    manifest_p = item / "manifest.json"
+                    index_p = item / "INDEX.md"
+                    manifest_sha = (
+                        hashlib.sha256(manifest_p.read_bytes()).hexdigest()
+                        if is_real_bundle_dir and regular(manifest_p)
+                        else None
+                    )
+                    index_sha = (
+                        hashlib.sha256(index_p.read_bytes()).hexdigest()
+                        if is_real_bundle_dir and regular(index_p)
+                        else None
+                    )
+                    bundle_fp = _canonical_sha256({
+                        "valid": bundle_info["valid"],
+                        "skills": bundle_info["skills"],
+                        "errors": bundle_info["errors"],
+                        "manifest_sha256": manifest_sha,
+                        "index_sha256": index_sha,
+                    })
+                    entries.append({"path": BUNDLE_DIR, "sha256": bundle_fp})
+                elif not _is_reparse_or_symlink(item) and item.is_dir():
+                    entries.append({"path": f"{FOLDER}/{item.name}", "sha256": "DIR"})
+                else:
+                    entries.append({"path": f"{FOLDER}/{item.name}", "sha256": "OTHER"})
 
     return _canonical_sha256(entries)
 
@@ -97,19 +133,39 @@ def derive_adoption_state(
             plan_digest = _canonical_sha256(plan)
 
     # 3. Applied (.agent-harness or explicit native gate)
+    layout = inspect_harness_layout(target)
     harness_dir = target / FOLDER
     checks_file = harness_dir / "checks.json"
-    verify_file = harness_dir / "verify.py"
     incomplete_install = False
     explicit_scaffold = False
     applied = False
     live_config_sha = None
     live_check_ids = []
+    skill_bundle_installed = layout["bundle_valid"]
+    bundle_status = layout["bundle_status"]
+    bundle_only = False
+    adoption_mode = "none"
 
-    if os.path.lexists(harness_dir):
-        if not harness_dir.is_dir() or not regular(checks_file) or not regular(verify_file):
+    if layout["bundle_only"]:
+        if planned and plan.get("native_gate_configured"):
+            live_check_ids = list(planned_checks or [])
+            live_config_sha = plan.get("native_config_sha256")
+            if not live_check_ids:
+                explicit_scaffold = True
+                reasons.append("explicit_scaffold_no_checks")
+            applied = True
+            adoption_mode = "native_gate_and_bundle"
+        else:
+            bundle_only = True
+            adoption_mode = "bundle_only"
+            reasons.append("verification_gate_not_installed")
+    elif layout["exists"]:
+        if not layout["is_dir"] or not layout["gate_files_present"]:
             incomplete_install = True
+            adoption_mode = "incomplete"
             reasons.append("incomplete_install")
+            if bundle_status == "invalid":
+                reasons.append("invalid_skill_bundle")
         else:
             try:
                 raw_checks = checks_file.read_bytes()
@@ -121,6 +177,13 @@ def derive_adoption_state(
                 if len(live_check_ids) == 0:
                     explicit_scaffold = True
                     reasons.append("explicit_scaffold_no_checks")
+                if bundle_status == "invalid":
+                    adoption_mode = "gate_with_invalid_bundle"
+                    reasons.append("invalid_skill_bundle")
+                elif skill_bundle_installed:
+                    adoption_mode = "gate_and_bundle"
+                else:
+                    adoption_mode = "gate_only"
                 if planned_checks is not None and live_check_ids != planned_checks:
                     reasons.append("applied_checks_differ_from_plan")
                 elif assessed and (planned or plan is None):
@@ -130,7 +193,10 @@ def derive_adoption_state(
                         applied = True
             except (OSError, ValueError):
                 incomplete_install = True
+                adoption_mode = "incomplete"
                 reasons.append("invalid_checks_json")
+                if bundle_status == "invalid":
+                    reasons.append("invalid_skill_bundle")
     elif planned and plan.get("native_gate_configured"):
         live_check_ids = list(planned_checks or [])
         live_config_sha = plan.get("native_config_sha256")
@@ -138,10 +204,11 @@ def derive_adoption_state(
             explicit_scaffold = True
             reasons.append("explicit_scaffold_no_checks")
         applied = True
+        adoption_mode = "native_gate"
 
     # 4. Verified (fresh PASS receipt bound to live config_sha256 and mandatory checks)
     verified = False
-    if applied and not explicit_scaffold:
+    if applied and not explicit_scaffold and bundle_status != "invalid":
         if not isinstance(receipt, dict):
             reasons.append("missing_verification_receipt")
         elif receipt.get("status") != "PASS":
@@ -204,6 +271,10 @@ def derive_adoption_state(
         "plan_digest": plan_digest,
         "incomplete_install": incomplete_install,
         "explicit_scaffold": explicit_scaffold,
+        "adoption_mode": adoption_mode,
+        "bundle_only": bundle_only,
+        "skill_bundle_installed": skill_bundle_installed,
+        "bundle_status": bundle_status,
         "invalidation_reasons": reasons,
         "evidence": {
             "assessed": assessed,
@@ -332,5 +403,28 @@ def explore_lifecycle_invariants(derive_fn=None):
         r9 = fn(root, assessment=assess, plan=plan_app, receipt=good_receipt, policy_requires_approval=True, approval={"approved": True, "plan_digest": p_dig, "receipt_run_id": "r1"})
         if r9["state"] != "READY":
             violations.append(f"Case 9 normal path expected READY, got {r9['state']}")
+
+    # Case 10: Valid bundle-only .agent-harness/kit/ -> partial adoption (not incomplete_install), never APPLIED/READY
+    from tools.skill_bundle import apply_skill_bundle
+
+    with TemporaryDirectory(prefix="kit-inv-bundle-") as btmp:
+        broot = Path(btmp)
+        (broot / "package.json").write_text('{"scripts":{"test":"ok"}}', encoding="utf-8")
+        (broot / "package-lock.json").write_text("{}", encoding="utf-8")
+        apply_skill_bundle(broot, skills=["verification-gate"], apply=True)
+        checked += 1
+        r10 = fn(
+            broot,
+            receipt={"run": "r-fake", "status": "PASS", "results": [{"id": "node-test", "status": "PASS"}]},
+        )
+        if (
+            r10.get("incomplete_install") is not False
+            or r10.get("bundle_only") is not True
+            or r10.get("skill_bundle_installed") is not True
+            or r10.get("adoption_mode") != "bundle_only"
+            or "incomplete_install" in r10.get("invalidation_reasons", [])
+            or STATE_INDEX.get(r10["state"], 99) >= STATE_INDEX["APPLIED"]
+        ):
+            violations.append(f"Case 10 bundle-only violation: {r10}")
 
     return {"passed": len(violations) == 0, "checked_cases": checked, "violations": violations}

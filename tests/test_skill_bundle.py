@@ -1,11 +1,16 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 from tempfile import mkdtemp
 import unittest
+from unittest import mock
 
+import tools.installer as installer_mod
+from tools.installer import inspect_harness_layout, inspect_skill_bundle
+from tools.kit import _canonical_sha256, verify_plan_and_render
 from tools.skill_bundle import apply_skill_bundle, verify_distributed_bundle
 
 KIT = Path(__file__).resolve().parents[1]
@@ -73,3 +78,352 @@ class SkillBundleTests(unittest.TestCase):
         # 4. Missing reference caught by verify_distributed_bundle
         (p2 / ".agent-harness/kit/skills/project-assessment/SKILL.md").unlink()
         self.assertFalse(verify_distributed_bundle(p2)["valid"])
+
+    def _make_python_project(self, prefix="bundle-py-"):
+        proj = self._make_dir(prefix)
+        (proj / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8")
+        (proj / "tests").mkdir()
+        (proj / "tests/test_ok.py").write_text(
+            "import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (proj / "pytest.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        return proj
+
+    def test_partial_adoption_ordering_bundle_then_gate_and_verify(self):
+        proj = self._make_python_project("order1-")
+        out_dir = self._make_dir("order1-out-")
+        plan_path = out_dir / "plan.json"
+        receipt_path = out_dir / "receipt.json"
+        fake_receipt_path = out_dir / "fake-receipt.json"
+
+        # 1. Bundle first -> valid partial adoption
+        bundled = json.loads(invoke_kit("bundle", proj, "--apply").stdout)
+        self.assertEqual(bundled["status"], "APPLIED")
+        agents_before = (proj / "AGENTS.md").read_bytes()
+        index_before = (proj / ".agent-harness/kit/INDEX.md").read_bytes()
+
+        st_bundle = json.loads(invoke_kit("status", proj).stdout)
+        self.assertEqual(st_bundle["state"], "ASSESSED")
+        self.assertFalse(st_bundle["incomplete_install"])
+        self.assertTrue(st_bundle["bundle_only"])
+        self.assertTrue(st_bundle["skill_bundle_installed"])
+        self.assertEqual(st_bundle["bundle_status"], "valid")
+        self.assertEqual(st_bundle["adoption_mode"], "bundle_only")
+        self.assertNotIn("incomplete_install", st_bundle["invalidation_reasons"])
+        self.assertIn("verification_gate_not_installed", st_bundle["invalidation_reasons"])
+
+        # READY remains unreachable for bundle-only even with a synthetic PASS receipt
+        fake_receipt_path.write_text(
+            json.dumps({"run": "fake-1", "status": "PASS", "results": [{"id": "pytest", "status": "PASS"}]}),
+            encoding="utf-8",
+        )
+        st_fake = json.loads(invoke_kit("status", proj, "--receipt", fake_receipt_path).stdout)
+        self.assertEqual(st_fake["state"], "ASSESSED")
+        self.assertTrue(st_fake["bundle_only"])
+
+        diag_bundle = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(diag_bundle["status"], "BUNDLE_ONLY")
+        self.assertEqual(diag_bundle["adoption_mode"], "bundle_only")
+        self.assertEqual(diag_bundle["bundle_status"], "valid")
+        self.assertEqual(diag_bundle["issues"], [])
+        self.assertTrue(diag_bundle["bundle_skills"])
+
+        uplan_err = invoke_kit("upgrade-plan", proj, code=1)
+        self.assertIn("BUNDLE_ONLY", uplan_err.stderr)
+
+        # 2. Plan & apply verification gate alongside existing bundle
+        plan_proc = invoke_kit("plan", proj, "--check", "pytest", "--plan-out", plan_path)
+        self.assertIn("Existing .agent-harness/kit skill bundle preserved.", plan_proc.stdout)
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan_data["preserved_paths"], [".agent-harness/kit", "AGENTS.md"])
+
+        st_planned = json.loads(invoke_kit("status", proj, "--plan", plan_path).stdout)
+        self.assertEqual(st_planned["state"], "PLANNED")
+        self.assertFalse(st_planned["incomplete_install"])
+        self.assertTrue(st_planned["bundle_only"])
+        self.assertEqual(st_planned["adoption_mode"], "bundle_only")
+
+        apply_proc = invoke_kit("apply", proj, "--plan", plan_path)
+        self.assertIn("Existing .agent-harness/kit skill bundle preserved.", apply_proc.stdout)
+        self.assertEqual((proj / "AGENTS.md").read_bytes(), agents_before)
+        self.assertEqual((proj / ".agent-harness/kit/INDEX.md").read_bytes(), index_before)
+        self.assertTrue((proj / ".agent-harness/checks.json").is_file())
+        self.assertTrue((proj / ".agent-harness/verify.py").is_file())
+        self.assertTrue(verify_distributed_bundle(proj)["valid"])
+
+        st_applied = json.loads(invoke_kit("status", proj, "--plan", plan_path).stdout)
+        self.assertEqual(st_applied["state"], "APPLIED")
+        self.assertFalse(st_applied["bundle_only"])
+        self.assertTrue(st_applied["skill_bundle_installed"])
+        self.assertEqual(st_applied["bundle_status"], "valid")
+        self.assertEqual(st_applied["adoption_mode"], "gate_and_bundle")
+
+        # 3. Execute verify.py -> PASS -> READY
+        vproc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py")],
+            env=dict(os.environ, PYTHONPATH=str(proj)),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(vproc.returncode, 0, (vproc.stdout, vproc.stderr))
+        receipt = json.loads(vproc.stdout)
+        self.assertEqual(receipt["status"], "PASS")
+        receipt_path.write_text(vproc.stdout, encoding="utf-8")
+
+        st_ready = json.loads(invoke_kit("status", proj, "--receipt", receipt_path).stdout)
+        self.assertEqual(st_ready["state"], "READY")
+        self.assertEqual(st_ready["adoption_mode"], "gate_and_bundle")
+        self.assertFalse(st_ready["bundle_only"])
+        self.assertTrue(st_ready["skill_bundle_installed"])
+        self.assertEqual(st_ready["bundle_status"], "valid")
+        self.assertEqual(st_ready["invalidation_reasons"], [])
+        self.assertTrue(verify_distributed_bundle(proj)["valid"])
+
+    def test_partial_adoption_ordering_gate_then_bundle_diagnose_and_upgrade(self):
+        proj = self._make_python_project("order2-")
+        out_dir = self._make_dir("order2-out-")
+        plan_path = out_dir / "plan.json"
+        uplan_path = out_dir / "uplan.json"
+
+        invoke_kit("plan", proj, "--check", "pytest", "--plan-out", plan_path)
+        invoke_kit("apply", proj, "--plan", plan_path)
+        bundled = json.loads(invoke_kit("bundle", proj, "--apply").stdout)
+        self.assertEqual(bundled["status"], "APPLIED")
+        self.assertTrue(verify_distributed_bundle(proj)["valid"])
+
+        diag1 = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(diag1["status"], "OUTDATED")
+        self.assertEqual(diag1["adoption_mode"], "gate_and_bundle")
+        self.assertEqual(diag1["bundle_status"], "valid")
+
+        uplan = json.loads(invoke_kit("upgrade-plan", proj, "--plan-out", uplan_path).stdout)
+        self.assertEqual(uplan["status"], "UPGRADE_PLANNED")
+        self.assertEqual(uplan["conflicts"], [])
+
+        up = json.loads(invoke_kit("upgrade", proj, "--plan", uplan_path, "--apply").stdout)
+        self.assertEqual(up["status"], "UPGRADED")
+        self.assertTrue(verify_distributed_bundle(proj)["valid"])
+
+        diag2 = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(diag2["status"], "CURRENT")
+        self.assertEqual(diag2["adoption_mode"], "gate_and_bundle")
+        self.assertEqual(diag2["bundle_status"], "valid")
+
+        uplan2 = json.loads(invoke_kit("upgrade-plan", proj).stdout)
+        self.assertEqual(uplan2["status"], "ALREADY_CURRENT")
+        self.assertEqual(uplan2["changes"], {})
+
+    def test_valid_gate_with_invalid_bundle_reports_conflict_and_caps_lifecycle(self):
+        proj = self._make_python_project("gate-bad-bundle-")
+        out_dir = self._make_dir("gate-bad-bundle-out-")
+        plan_path = out_dir / "plan.json"
+        uplan_path = out_dir / "uplan.json"
+        uplan_conflict_path = out_dir / "uplan-conflict.json"
+        receipt_path = out_dir / "receipt.json"
+
+        invoke_kit("plan", proj, "--check", "pytest", "--plan-out", plan_path)
+        invoke_kit("apply", proj, "--plan", plan_path)
+        invoke_kit("bundle", proj, "--apply")
+        invoke_kit("upgrade-plan", proj, "--plan-out", uplan_path)
+        invoke_kit("upgrade", proj, "--plan", uplan_path, "--apply")
+
+        vproc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py")],
+            env=dict(os.environ, PYTHONPATH=str(proj)),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(vproc.returncode, 0, (vproc.stdout, vproc.stderr))
+        receipt_path.write_text(vproc.stdout, encoding="utf-8")
+
+        st_ok = json.loads(invoke_kit("status", proj, "--receipt", receipt_path).stdout)
+        self.assertEqual(st_ok["state"], "READY")
+        self.assertEqual(st_ok["adoption_mode"], "gate_and_bundle")
+
+        # Corrupt .agent-harness/kit/manifest.json while v2 gate remains intact
+        (proj / ".agent-harness/kit/manifest.json").write_text("{corrupt", encoding="utf-8")
+
+        st_bad = json.loads(invoke_kit("status", proj, "--receipt", receipt_path).stdout)
+        self.assertEqual(st_bad["adoption_mode"], "gate_with_invalid_bundle")
+        self.assertEqual(st_bad["bundle_status"], "invalid")
+        self.assertFalse(st_bad["skill_bundle_installed"])
+        self.assertFalse(st_bad["incomplete_install"])
+        self.assertIn("invalid_skill_bundle", st_bad["invalidation_reasons"])
+        self.assertEqual(st_bad["state"], "APPLIED")
+
+        diag_bad = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(diag_bad["status"], "CONFLICT")
+        self.assertEqual(diag_bad["adoption_mode"], "gate_with_invalid_bundle")
+        self.assertEqual(diag_bad["bundle_status"], "invalid")
+
+        uplan_bad = json.loads(invoke_kit("upgrade-plan", proj, "--plan-out", uplan_conflict_path).stdout)
+        self.assertEqual(uplan_bad["status"], "CONFLICT")
+        self.assertEqual(uplan_bad["conflicts"], [".agent-harness/kit"])
+
+        up_bad = json.loads(invoke_kit("upgrade", proj, "--plan", uplan_conflict_path, "--apply", code=1).stdout)
+        self.assertEqual(up_bad["status"], "CONFLICT")
+        self.assertFalse(up_bad["mutated"])
+
+    def test_negative_collisions_corrupt_bundles_symlinks_leaked_kit_path_and_plan_drift(self):
+        # 1. Genuine checks.json collision (alone and alongside valid bundle)
+        for with_bundle in (False, True):
+            proj = self._make_python_project("neg-checks-")
+            if with_bundle:
+                invoke_kit("bundle", proj, "--apply")
+            else:
+                (proj / ".agent-harness").mkdir()
+            (proj / ".agent-harness/checks.json").write_text("custom checks\n", encoding="utf-8")
+            invoke_kit("plan", proj, "--check", "pytest", code=1)
+            self.assertEqual((proj / ".agent-harness/checks.json").read_text(encoding="utf-8"), "custom checks\n")
+
+        # 2. Existing verify.py collision alongside valid bundle
+        proj_ver = self._make_python_project("neg-verify-")
+        invoke_kit("bundle", proj_ver, "--apply")
+        (proj_ver / ".agent-harness/verify.py").write_text("# existing verify\n", encoding="utf-8")
+        invoke_kit("plan", proj_ver, "--check", "pytest", code=1)
+        self.assertEqual((proj_ver / ".agent-harness/verify.py").read_text(encoding="utf-8"), "# existing verify\n")
+
+        # 3. Unknown entry alongside valid bundle
+        proj_unk = self._make_python_project("neg-unk-")
+        invoke_kit("bundle", proj_unk, "--apply")
+        (proj_unk / ".agent-harness/custom.txt").write_text("team custom\n", encoding="utf-8")
+        invoke_kit("plan", proj_unk, "--check", "pytest", code=1)
+        st_unk = json.loads(invoke_kit("status", proj_unk).stdout)
+        self.assertTrue(st_unk["incomplete_install"])
+        self.assertEqual(st_unk["adoption_mode"], "incomplete")
+        self.assertEqual(json.loads(invoke_kit("diagnose", proj_unk).stdout)["status"], "INCOMPLETE")
+
+        # 4. Empty .agent-harness directory refused and classified as incomplete
+        proj_empty = self._make_python_project("neg-empty-")
+        (proj_empty / ".agent-harness").mkdir()
+        invoke_kit("plan", proj_empty, "--check", "pytest", code=1)
+        self.assertTrue(json.loads(invoke_kit("status", proj_empty).stdout)["incomplete_install"])
+        self.assertEqual(json.loads(invoke_kit("diagnose", proj_empty).stdout)["status"], "INCOMPLETE")
+
+        # 5. Forged / corrupt bundles rejected uniformly
+        def make_bundled():
+            p = self._make_python_project("neg-bundle-")
+            invoke_kit("bundle", p, "--skill", "verification-gate", "--apply")
+            return p
+
+        def assert_bundle_rejected(p):
+            self.assertFalse(verify_distributed_bundle(p)["valid"])
+            self.assertFalse(inspect_harness_layout(p)["can_install_gate"])
+            invoke_kit("plan", p, "--check", "pytest", code=1)
+            st = json.loads(invoke_kit("status", p).stdout)
+            self.assertTrue(st["incomplete_install"])
+            self.assertEqual(st["bundle_status"], "invalid")
+            self.assertEqual(json.loads(invoke_kit("diagnose", p).stdout)["status"], "INCOMPLETE")
+
+        # 5a. Escaping managed_files key
+        p_esc = make_bundled()
+        m_path = p_esc / ".agent-harness/kit/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["managed_files"][".agent-harness/kit/../outside.txt"] = "a" * 64
+        m_path.write_text(json.dumps(m), encoding="utf-8")
+        assert_bundle_rejected(p_esc)
+
+        # 5b. Non-64-hex digest
+        p_hex = make_bundled()
+        m_path = p_hex / ".agent-harness/kit/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["managed_files"][".agent-harness/kit/INDEX.md"] = "not-a-sha256"
+        m_path.write_text(json.dumps(m), encoding="utf-8")
+        assert_bundle_rejected(p_hex)
+
+        # 5c. Missing INDEX.md key in managed_files
+        p_noidx_key = make_bundled()
+        m_path = p_noidx_key / ".agent-harness/kit/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["managed_files"].pop(".agent-harness/kit/INDEX.md")
+        m_path.write_text(json.dumps(m), encoding="utf-8")
+        assert_bundle_rejected(p_noidx_key)
+
+        # 5d. Missing referenced managed file on disk
+        p_ghost = make_bundled()
+        m_path = p_ghost / ".agent-harness/kit/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["managed_files"][".agent-harness/kit/ghost.md"] = "b" * 64
+        m_path.write_text(json.dumps(m), encoding="utf-8")
+        assert_bundle_rejected(p_ghost)
+
+        # 5e. Missing INDEX.md on disk
+        p_noidx = make_bundled()
+        (p_noidx / ".agent-harness/kit/INDEX.md").unlink()
+        assert_bundle_rejected(p_noidx)
+
+        # 5f. Corrupt manifest.json
+        p_badjson = make_bundled()
+        (p_badjson / ".agent-harness/kit/manifest.json").write_text("{", encoding="utf-8")
+        assert_bundle_rejected(p_badjson)
+
+        # 5g. Empty skills list
+        p_noskills = make_bundled()
+        m_path = p_noskills / ".agent-harness/kit/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["skills"] = []
+        m_path.write_text(json.dumps(m), encoding="utf-8")
+        assert_bundle_rejected(p_noskills)
+
+        # 5h. Deleted SKILL.md
+        p_noskill_file = make_bundled()
+        (p_noskill_file / ".agent-harness/kit/skills/verification-gate/SKILL.md").unlink()
+        assert_bundle_rejected(p_noskill_file)
+
+        # 5i. kit as regular file
+        p_kit_file = self._make_python_project("neg-kitfile-")
+        (p_kit_file / ".agent-harness").mkdir()
+        (p_kit_file / ".agent-harness/kit").write_text("not a dir\n", encoding="utf-8")
+        assert_bundle_rejected(p_kit_file)
+
+        # 6. Leaked absolute KIT path rejected identically across verify_distributed_bundle, status, diagnose, plan
+        p_leak = make_bundled()
+        idx_p = p_leak / ".agent-harness/kit/INDEX.md"
+        idx_p.write_text(idx_p.read_text(encoding="utf-8") + f"\nLeaked: {KIT.resolve()}\n", encoding="utf-8")
+        assert_bundle_rejected(p_leak)
+
+        # 7. Deterministic symlink/reparse rejection + live OS symlink check when permitted
+        p_sym = make_bundled()
+        skills_dir = (p_sym / ".agent-harness/kit/skills").resolve()
+        real_check = installer_mod._is_reparse_or_symlink
+        with mock.patch.object(
+            installer_mod,
+            "_is_reparse_or_symlink",
+            side_effect=lambda p: True if Path(p).resolve() == skills_dir else real_check(p),
+        ):
+            res_sym = inspect_skill_bundle(p_sym)
+            self.assertFalse(res_sym["valid"])
+            self.assertFalse(inspect_harness_layout(p_sym)["can_install_gate"])
+
+        outside_dir = self._make_dir("neg-sym-outside-")
+        (outside_dir / "secret.md").write_text("# outside\n", encoding="utf-8")
+        sym_path = p_sym / ".agent-harness/kit/link-out"
+        try:
+            os.symlink(outside_dir, sym_path, target_is_directory=True)
+        except OSError:
+            pass
+        else:
+            self.assertFalse(inspect_skill_bundle(p_sym)["valid"])
+            self.assertFalse(inspect_harness_layout(p_sym)["can_install_gate"])
+
+        # 8. Plan created before bundle --apply fails closed after bundle --apply;
+        #    tampered preserved_paths fails closed even with recomputed plan_digest
+        p_drift = self._make_python_project("neg-drift-")
+        out_dir = self._make_dir("neg-drift-out-")
+        pre_plan = out_dir / "pre-plan.json"
+        invoke_kit("plan", p_drift, "--check", "pytest", "--plan-out", pre_plan)
+        invoke_kit("bundle", p_drift, "--apply")
+        invoke_kit("apply", p_drift, "--plan", pre_plan, code=1)
+        self.assertFalse((p_drift / ".agent-harness/checks.json").exists())
+
+        post_plan_path = out_dir / "post-plan.json"
+        invoke_kit("plan", p_drift, "--check", "pytest", "--plan-out", post_plan_path)
+        tampered = json.loads(post_plan_path.read_text(encoding="utf-8"))
+        tampered["preserved_paths"] = ["AGENTS.md"]
+        tampered.pop("plan_digest")
+        tampered["plan_digest"] = _canonical_sha256(tampered)
+        with self.assertRaisesRegex(ValueError, "Preserved paths differ"):
+            verify_plan_and_render(p_drift.resolve(), tampered)
