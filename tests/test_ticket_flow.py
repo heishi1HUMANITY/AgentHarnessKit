@@ -1714,9 +1714,16 @@ class ReviewPacketAndCLITests(unittest.TestCase):
             dict(base_ev, ci_required=False),
             # required_checks without ci_result (D3d)
             {k: v for k, v in base_ev.items() if k != "ci_result"},
-            # ci_result conflicts with ci_status / ci_head_sha / required_checks (D3d)
+            # ci_result conflicts or missing/None status/head_sha (D3d, I1)
             dict(base_ev, ci_result=dict(ci_a, status="FAIL")),
             dict(base_ev, ci_result=dict(ci_a, head_sha=head_b)),
+            dict(base_ev, ci_result={}),
+            dict(base_ev, ci_result={"passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": None, "head_sha": None, "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": "PASS", "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": "PASS", "head_sha": None, "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": "PASS", "head_sha": "   ", "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": None, "head_sha": head_a, "passed_checks": ["unit"]}),
             dict(base_ev, required_checks=["unit", "lint"]),
             # non-bool merged
             dict(base_ev, merged="yes"),
@@ -1742,6 +1749,27 @@ class ReviewPacketAndCLITests(unittest.TestCase):
         advance_stage(st_confirm, "pr_ci_merge", base_ev)
         self.assertEqual(st_confirm["stages"]["pr_ci_merge"]["status"], "merged")
 
+        # I4: Enriched merge_result without duplicating ev["head_binding"] succeeds (and validates live repo_root)
+        st_a_fallback = json.loads(json.dumps(st_a))
+        ev_no_hb = {k: v for k, v in base_ev.items() if k != "head_binding"}
+        ev_no_hb["repo_root"] = str(repo)
+        advance_stage(st_a_fallback, "pr_ci_merge", ev_no_hb)
+        self.assertEqual(
+            st_a_fallback["stages"]["pr_ci_merge"]["head_binding"]["committed_tree_sha"],
+            enriched_a["head_binding"]["committed_tree_sha"],
+        )
+        self.assertTrue(validate_run_state(json.loads(json.dumps(st_a_fallback)))["valid"])
+
+        # Tampered merge_result.head_binding without ev["head_binding"] is still rejected
+        tampered_mr = json.loads(json.dumps(merge_ok))
+        tampered_mr["head_binding"]["head_sha"] = head_b
+        with self.assertRaises(ValueError):
+            advance_stage(
+                json.loads(json.dumps(st_a)),
+                "pr_ci_merge",
+                dict(ev_no_hb, merge_result=tampered_mr),
+            )
+
         # Enriched committed_head binding advances Stage 8 and reloads cleanly (D1)
         advance_stage(st_a, "pr_ci_merge", base_ev)
         self.assertEqual(st_a["stages"]["pr_ci_merge"]["reviewer_id"], "rev-impl")
@@ -1749,7 +1777,7 @@ class ReviewPacketAndCLITests(unittest.TestCase):
         reloaded_a = json.loads(json.dumps(st_a))
         self.assertTrue(validate_run_state(reloaded_a)["valid"])
 
-        # Reload tamper detection on persisted Stage 8, Stage 4 verification, packet["checks"] (D2), and Stage 9
+        # Reload tamper detection on persisted Stage 8 (I2), Stage 4 verification, packet["checks"] (D2), and Stage 9
         tamper_cases = [
             lambda s: s["stages"]["pr_ci_merge"].__setitem__("head_sha", head_b),
             lambda s: s["stages"]["pr_ci_merge"].pop("head_binding"),
@@ -1760,9 +1788,43 @@ class ReviewPacketAndCLITests(unittest.TestCase):
             lambda s: s["stages"]["implement"]["verification"].__setitem__("status", "FAIL"),
             lambda s: s["stages"]["impl_review"]["review_packet"].__setitem__("checks", {"status": "FAIL"}),
             lambda s: s["stages"]["impl_review"]["review_packet"].__setitem__("checks", "malformed"),
+            # I2: contradictory Stage 8 (status, merged) pairs, auth bypass, and tampered carried fields
+            lambda s: (
+                s.__setitem__("authorization", "implement"),
+                s["stages"]["pr_ci_merge"].__setitem__("status", "merged"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "merged"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ready_to_merge"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", True),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ci_failed"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", True),
+                s["stages"]["pr_ci_merge"].__setitem__("ci_fix_required", True),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ci_failed"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+                s["stages"]["pr_ci_merge"].__setitem__("ci_fix_required", False),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "unknown_status"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+            ),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("merged", 1),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("ci_fix_required", True),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("working_tree_dirty", True),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("working_tree_dirty", 0),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("verification_status", "FAIL"),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("verification_candidate_digest", "tampered"),
             lambda s: (
                 s["stages"]["pr_ci_merge"].__setitem__("merged", False),
-                s["stages"]["pr_ci_merge"].__setitem__("status", "pr_ready"),
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ready_to_merge"),
                 s["stages"].__setitem__("reconcile_close", {"status": "completed", "merge_confirmed": True, "issues_closed": True}),
             ),
         ]

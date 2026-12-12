@@ -752,6 +752,18 @@ def validate_delivery_review_binding(review_approval, expected_head_sha, repo_ro
 
 def validate_delivery_verification(verification, review_approval, expected_head_sha):
     """Validate that a local verification receipt passed and matches the delivery-bound review and head."""
+    if not _is_nonempty_str(expected_head_sha):
+        return {
+            "valid": False,
+            "reason": "expected_head_sha_required",
+            "errors": ["expected_head_sha must be a non-empty string."],
+        }
+    if not isinstance(review_approval, dict):
+        return {
+            "valid": False,
+            "reason": "review_approval_required",
+            "errors": ["review_approval must be a JSON object."],
+        }
     if not isinstance(verification, dict) or not verification:
         return {"valid": False, "reason": "verification_required", "errors": ["Passing verification receipt is required."]}
     if verification.get("status") != "PASS":
@@ -789,7 +801,7 @@ def validate_delivery_verification(verification, review_approval, expected_head_
                     "errors": [f"verification.{opt_field} must be a non-empty string when provided."],
                 }
 
-    hb = review_approval.get("head_binding") if isinstance(review_approval, dict) else None
+    hb = review_approval.get("head_binding")
     mode = hb.get("mode") if isinstance(hb, dict) else "committed_head"
     verif_cand = verification["candidate_digest"]
     verif_dirty = verification.get("working_tree_dirty")

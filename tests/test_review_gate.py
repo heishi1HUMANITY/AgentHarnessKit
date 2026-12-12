@@ -663,6 +663,18 @@ class ReviewGateTests(unittest.TestCase):
             "verification_working_tree_dirty",
         )
 
+        # I3: non-dict review_approval and blank/missing expected_head_sha return structured errors
+        for bad_approval in (None, "bad", 123, []):
+            res_bad_appr = validate_delivery_verification(verif_exact, bad_approval, head_exact)
+            self.assertFalse(res_bad_appr["valid"], bad_approval)
+            self.assertEqual(res_bad_appr["reason"], "review_approval_required")
+        for bad_head in ("", "   ", None, 42):
+            res_bad_head = validate_delivery_verification(
+                {"status": "PASS", "candidate_digest": pkt_a["candidate_digest"]}, gate_a, bad_head
+            )
+            self.assertFalse(res_bad_head["valid"], bad_head)
+            self.assertEqual(res_bad_head["reason"], "expected_head_sha_required")
+
         # CLI review bind-head positive & negative
         wt_approval_path = out_dir / "gate-wt.json"
         bound_out_path = out_dir / "bound-wt.json"

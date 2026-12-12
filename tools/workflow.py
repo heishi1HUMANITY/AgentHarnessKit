@@ -1092,6 +1092,12 @@ def advance_stage(state, target_stage, evidence=None):
             provided_hb = ev["head_binding"]
         elif can_confirm_merge:
             provided_hb = prev_pr.get("head_binding")
+        elif (
+            ev.get("merged") is True
+            and isinstance(ev.get("merge_result"), dict)
+            and isinstance(ev["merge_result"].get("head_binding"), dict)
+        ):
+            provided_hb = ev["merge_result"]["head_binding"]
         else:
             provided_hb = None
 
@@ -1148,11 +1154,19 @@ def advance_stage(state, target_stage, evidence=None):
                 raise ValueError("Stage 8 (pr_ci_merge) ci_result must be an object.")
             res_status = ci_result.get("status")
             res_head = ci_result.get("head_sha")
-            if ci_status is not None and res_status is not None and ci_status != res_status:
+            if res_status != "PASS":
+                raise ValueError(
+                    f"Stage 8 (pr_ci_merge) ci_result.status must be 'PASS' (got {res_status!r})."
+                )
+            if not _is_nonempty_str(res_head) or res_head != head_sha:
+                raise ValueError(
+                    f"Stage 8 (pr_ci_merge) ci_result.head_sha ({res_head!r}) must match head_sha ({head_sha!r})."
+                )
+            if ci_status is not None and ci_status != res_status:
                 raise ValueError(
                     f"Stage 8 (pr_ci_merge) ci_status ({ci_status!r}) conflicts with ci_result.status ({res_status!r})."
                 )
-            if ci_head_sha is not None and res_head is not None and ci_head_sha != res_head:
+            if ci_head_sha is not None and ci_head_sha != res_head:
                 raise ValueError(
                     f"Stage 8 (pr_ci_merge) ci_head_sha ({ci_head_sha!r}) conflicts with ci_result.head_sha ({res_head!r})."
                 )
@@ -1339,57 +1353,85 @@ def validate_run_state(state):
         pr_stage = stages["pr_ci_merge"]
         if not isinstance(pr_stage, dict):
             errors.append("pr_ci_merge stage must be an object")
-        elif pr_stage.get("merged") or pr_stage.get("status") in ("ready_to_merge", "merged"):
-            if pr_stage.get("merged") and state.get("authorization") != "merge":
-                errors.append("merged state present without merge authorization")
-            active_name = _active_impl_stage_name(state)
-            active = stages.get(active_name)
-            if active_name not in stages or not review_approved.get(active_name):
-                errors.append(f"pr_ci_merge state present without valid approved {active_name}")
-            elif isinstance(active, dict) and active.get("candidate_digest") != _active_candidate_digest(state):
-                errors.append("active implementation review is stale relative to current candidate_digest")
-            else:
-                pr_head = pr_stage.get("head_sha")
-                if not _is_nonempty_str(pr_head):
-                    errors.append("pr_ci_merge requires non-empty head_sha")
+        else:
+            pr_status = pr_stage.get("status")
+            pr_merged = pr_stage.get("merged")
+            if type(pr_merged) is not bool:
+                errors.append("pr_ci_merge.merged must be a boolean")
+            elif (pr_status, pr_merged) == ("ci_failed", False):
+                if pr_stage.get("ci_fix_required") is not True:
+                    errors.append("pr_ci_merge ci_failed stage requires ci_fix_required=True")
+            elif (pr_status, pr_merged) in (("ready_to_merge", False), ("merged", True)):
+                if pr_status == "merged" and state.get("authorization") != "merge":
+                    errors.append("merged state present without merge authorization")
+                if pr_stage.get("ci_fix_required") is True:
+                    errors.append("pr_ci_merge ready_to_merge/merged stage cannot have ci_fix_required=True")
+                active_name = _active_impl_stage_name(state)
+                active = stages.get(active_name)
+                if active_name not in stages or not review_approved.get(active_name):
+                    errors.append(f"pr_ci_merge state present without valid approved {active_name}")
+                elif isinstance(active, dict) and active.get("candidate_digest") != _active_candidate_digest(state):
+                    errors.append("active implementation review is stale relative to current candidate_digest")
                 else:
-                    effective_approval, rb_check = _resolve_delivery_approval(
-                        review_gates.get(active_name),
-                        pr_head,
-                        provided_head_binding=pr_stage.get("head_binding"),
-                        require_persisted_binding=True,
-                    )
-                    if not rb_check["valid"]:
-                        errors.append(
-                            f"pr_ci_merge review head binding invalid ({rb_check['reason']}): "
-                            + "; ".join(rb_check["errors"])
-                        )
+                    pr_head = pr_stage.get("head_sha")
+                    if not _is_nonempty_str(pr_head):
+                        errors.append("pr_ci_merge requires non-empty head_sha")
                     else:
-                        for field in (
-                            "reviewer_id",
-                            "reviewer_context",
-                            "review_kind",
-                            "candidate_digest",
-                            "packet_digest",
-                            "checks_digest",
-                            "reviewed_head_sha",
-                        ):
-                            if pr_stage.get(field) != effective_approval.get(field):
-                                errors.append(f"pr_ci_merge.{field} does not match approved delivery binding")
-                        verif_check = validate_delivery_verification(
-                            _active_verification(state), effective_approval, pr_head
+                        effective_approval, rb_check = _resolve_delivery_approval(
+                            review_gates.get(active_name),
+                            pr_head,
+                            provided_head_binding=pr_stage.get("head_binding"),
+                            require_persisted_binding=True,
                         )
-                        if not verif_check["valid"]:
+                        if not rb_check["valid"]:
                             errors.append(
-                                f"pr_ci_merge verification invalid ({verif_check['reason']}): "
-                                + "; ".join(verif_check["errors"])
+                                f"pr_ci_merge review head binding invalid ({rb_check['reason']}): "
+                                + "; ".join(rb_check["errors"])
                             )
-                if pr_stage.get("ci_required") is not True:
-                    errors.append("pr_ci_merge requires ci_required=True")
-                if pr_stage.get("ci_status") != "PASS":
-                    errors.append("pr_ci_merge requires ci_status=='PASS'")
-                if not _is_nonempty_str(pr_head) or pr_stage.get("ci_head_sha") != pr_head:
-                    errors.append("pr_ci_merge ci_head_sha does not match head_sha")
+                        else:
+                            for field in (
+                                "reviewer_id",
+                                "reviewer_context",
+                                "review_kind",
+                                "candidate_digest",
+                                "packet_digest",
+                                "checks_digest",
+                                "reviewed_head_sha",
+                            ):
+                                if pr_stage.get(field) != effective_approval.get(field):
+                                    errors.append(f"pr_ci_merge.{field} does not match approved delivery binding")
+                            expected_dirty = bool(effective_approval["working_tree_dirty"])
+                            if (
+                                type(pr_stage.get("working_tree_dirty")) is not bool
+                                or pr_stage.get("working_tree_dirty") != expected_dirty
+                            ):
+                                errors.append("pr_ci_merge.working_tree_dirty does not match approved delivery binding")
+                            active_verif = _active_verification(state)
+                            verif_check = validate_delivery_verification(
+                                active_verif, effective_approval, pr_head
+                            )
+                            if not verif_check["valid"]:
+                                errors.append(
+                                    f"pr_ci_merge verification invalid ({verif_check['reason']}): "
+                                    + "; ".join(verif_check["errors"])
+                                )
+                            else:
+                                if pr_stage.get("verification_status") != "PASS":
+                                    errors.append("pr_ci_merge.verification_status must be 'PASS'")
+                                if pr_stage.get("verification_candidate_digest") != active_verif["candidate_digest"]:
+                                    errors.append(
+                                        "pr_ci_merge.verification_candidate_digest does not match active verification"
+                                    )
+                    if pr_stage.get("ci_required") is not True:
+                        errors.append("pr_ci_merge requires ci_required=True")
+                    if pr_stage.get("ci_status") != "PASS":
+                        errors.append("pr_ci_merge requires ci_status=='PASS'")
+                    if not _is_nonempty_str(pr_head) or pr_stage.get("ci_head_sha") != pr_head:
+                        errors.append("pr_ci_merge ci_head_sha does not match head_sha")
+            else:
+                errors.append(
+                    f"pr_ci_merge has invalid (status, merged) pair: ({pr_status!r}, {pr_merged!r})"
+                )
 
     if "reconcile_close" in stages:
         pr_stage = stages.get("pr_ci_merge")
