@@ -184,7 +184,7 @@ class DeliveryTests(unittest.TestCase):
         )
 
         # CLI deliver preflight and pr-body
-        pre = json.loads(invoke_cli("deliver", "preflight", "--repo-root", KIT, "--base", "main").stdout)
-        self.assertEqual(pre["base_ref"], "main")
+        pre = json.loads(invoke_cli("deliver", "preflight", "--repo-root", KIT, "--base", "HEAD").stdout)
+        self.assertEqual(pre["base_ref"], "HEAD")
         pr_body = invoke_cli("deliver", "pr-body", "--issue", "18", "--criteria", "AC1").stdout
         self.assertIn("Closes #18", pr_body)
