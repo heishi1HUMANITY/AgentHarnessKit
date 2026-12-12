@@ -59,16 +59,23 @@ def _run_unit_tests(root, modules=None):
         errors="replace",
     )
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    ran_match = re.search(r"Ran (\d+) tests?", combined)
-    tests_run = int(ran_match.group(1)) if ran_match else 0
-    skip_match = re.search(r"skipped=(\d+)", combined)
+    ran_matches = list(re.finditer(r"^Ran (\d+) tests? in ", combined, re.MULTILINE))
+    if ran_matches:
+        last_ran = ran_matches[-1]
+        tests_run = int(last_ran.group(1))
+        tail = combined[last_ran.end():]
+    else:
+        tests_run = 0
+        tail = combined
+    skip_match = re.search(r"skipped=(\d+)", tail)
     tests_skipped = int(skip_match.group(1)) if skip_match else 0
-    fail_match = re.search(r"failures=(\d+)", combined)
-    err_match = re.search(r"errors=(\d+)", combined)
+    fail_match = re.search(r"failures=(\d+)", tail)
+    err_match = re.search(r"errors=(\d+)", tail)
     tests_failed = (int(fail_match.group(1)) if fail_match else 0) + (int(err_match.group(1)) if err_match else 0)
 
     reasons = []
     if proc.returncode != 0:
+        print(combined, file=sys.stderr, flush=True)
         reasons.append(f"unittest_exit_{proc.returncode}")
     if tests_run == 0:
         reasons.append("empty_test_discovery")
