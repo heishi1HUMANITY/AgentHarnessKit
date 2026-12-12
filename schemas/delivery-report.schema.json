@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit delivery report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "issue_ids",
+    "pr",
+    "review_verdict",
+    "ci",
+    "merge_confirmed",
+    "issues_closed",
+    "cleanup",
+    "board_status",
+    "next_ready"
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "issue_ids": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "integer", "minimum": 1}
+    },
+    "pr": {
+      "type": "object",
+      "required": ["number", "url", "head_sha"],
+      "properties": {
+        "number": {"type": "integer", "minimum": 1},
+        "url": {"type": "string"},
+        "head_sha": {"type": "string", "minLength": 1},
+        "reused": {"type": "boolean"}
+      }
+    },
+    "review_verdict": {"type": "string", "minLength": 1},
+    "ci": {
+      "type": "object",
+      "required": ["status", "head_sha"],
+      "properties": {
+        "status": {"type": "string"},
+        "head_sha": {"type": "string"}
+      }
+    },
+    "merge_confirmed": {"type": "boolean"},
+    "issues_closed": {"type": "boolean"},
+    "cleanup": {
+      "type": "object",
+      "required": ["base_synced", "deleted_branches", "skipped"],
+      "properties": {
+        "base_synced": {"type": "boolean"},
+        "deleted_branches": {"type": "array", "items": {"type": "string"}},
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["target", "reason"],
+            "properties": {
+              "target": {"type": "string"},
+              "reason": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "board_status": {"type": "string"},
+    "next_ready": {
+      "type": "array",
+      "items": {"type": "integer", "minimum": 1}
+    }
+  }
+}

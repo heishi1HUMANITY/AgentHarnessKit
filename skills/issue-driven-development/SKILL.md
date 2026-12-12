@@ -54,9 +54,9 @@ Track progress in a local state file outside the repository working tree (e.g. a
 7. **`re_review` — Re-review the exact candidate**:
    Verify packet freshness (`packet-check`), regenerate a `re-review` packet for the updated candidate, and obtain independent approval on the exact diff and checks.
 8. **`pr_ci_merge` — PR, required CI, and authorized merge**:
-   Confirm the active approval matches `candidate_digest`. Prepare PR evidence with closing links, acceptance mapping, check outcomes, and gaps. Require `ci_status == "PASS"` on the exact PR `head_sha` (or stop if CI is pending/failed/missing; CI fixes return to Stage 6). Stop cleanly (`awaiting_merge_authority`) unless `merge` authorization was explicitly granted.
+   Confirm the active approval matches `candidate_digest`. Prepare PR evidence with closing links (`deliver pr-body` via [delivery.py](../../tools/delivery.py)), acceptance mapping, check outcomes, and gaps. Require `ci_status == "PASS"` on the exact PR `head_sha` (or stop if CI is pending/failed/missing; CI fixes return to Stage 6). Stop cleanly (`awaiting_merge_authority`) unless `merge` authorization was explicitly granted.
 9. **`reconcile_close` — Confirm closure, sync base, clean up, report next**:
-   Confirm PR merge and issue closure, fast-forward/sync the local base, clean only owned merged branches/worktrees, update the project board (or report manual board follow-up if no board integration is active), and run `next` to report newly unblocked work.
+   Confirm PR merge and issue closure, fast-forward/sync the local base, clean only owned merged branches/worktrees (`deliver cleanup --apply`), update the project board (see [issue-triage](../issue-triage/SKILL.md)), and run `next` to report newly unblocked work.
 
 ## Review packets and staleness
 

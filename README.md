@@ -30,6 +30,7 @@ python tools/ticket_flow.py next --github --issue 16
 python tools/ticket_flow.py graph --github
 python tools/ticket_flow.py triage preview --proposal proposal.json --github
 python tools/ticket_flow.py board sync --config board.json --issue 16 --target in_progress --actor agent-1
+python tools/ticket_flow.py deliver preflight --repo-root . --base main
 ```
 
 - **次に着手できる Issue を選ぶ**: `next` は設定されたフェーズ順・優先度・残余パス長・下流件数で 1 件を選びます（トラッキング親・作業中・オープン PR あり・未完了ブロッカーありは除外）。
