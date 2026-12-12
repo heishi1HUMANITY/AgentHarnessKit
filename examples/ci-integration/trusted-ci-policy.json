@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "baseline_revision": "main",
+  "required_jobs": ["build", "unit-tests", "harness-gate"],
+  "protected_surfaces": [
+    "runner",
+    "policy",
+    "fixtures",
+    "test_skips",
+    "model_bounds",
+    "expected_ids"
+  ],
+  "external_or_device_checks": ["hardware-smoke"],
+  "owner_authority_source": "github-protected-review"
+}

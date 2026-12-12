@@ -30,3 +30,9 @@ python tools/ticket_flow.py review verify --mode full
 ## Trust boundary of local records
 
 Local review packet and result JSON files are unprivileged workspace artifacts. Integrity comes from binding digests (`base_sha`, `plan_digest`, `candidate_digest`, `packet_digest`, `checks_digest`), `read_only_verified`, and independent reviewer identity/context checks rather than file permissions.
+
+## Repository prerequisites, fallback, and self-review
+
+- **Repository prerequisites**: Protect the base branch, require trusted CI status checks, and keep owner approval authority and [ci-policy.schema.json](../../schemas/ci-policy.schema.json) baselines outside candidate-controlled files (see [examples/ci-integration](../../examples/ci-integration/README.md)).
+- **Unavailable review infrastructure**: When an independent agent or human reviewer cannot run, record `reviewer_status: "reviewer_unavailable"` (or `BLOCKED`) and stop rather than treating a local digest regeneration as owner approval.
+- **Self-review representation**: If the author checks their own work, represent it explicitly as `reviewer_kind: "self"` (`SELF_REVIEW_ONLY`, `unqualified_pass: false`). Self-review never grants an unqualified `PASS` for protected changes.
