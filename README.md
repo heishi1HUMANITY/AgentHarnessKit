@@ -20,6 +20,20 @@
 
 導入済みの仕組みを点検する場合は `harness-audit`、同じミスの再発を防ぐ場合は `harness-improvement` を指定します。全10スキルは [AI 向け入口](AGENTS.md) から辿れます。
 
+## Issue 駆動で進める (`ticket-flow`)
+
+キット自身のバックログや GitHub Issue を依存関係付きで選び、9 段階の契約に沿って進める場合は [Issue 駆動デリバリ](skills/issue-driven-development/SKILL.md) と `tools/ticket_flow.py` を使います。
+
+```sh
+python tools/ticket_flow.py next --github
+python tools/ticket_flow.py next --github --issue 13
+python tools/ticket_flow.py graph --github
+```
+
+- **次に着手できる Issue を選ぶ**: `next` は設定されたフェーズ順・優先度・残余パス長・下流件数で 1 件を選びます（トラッキング親・作業中・オープン PR あり・未完了ブロッカーありは除外）。
+- **途中のセッションから再開する**: `python tools/ticket_flow.py run resume --state <state.json>` で既存の claim を二重取得せずに再開位置を確認できます。
+- **読み取り専用のレビューパケット**: `packet` / `packet-check` は差分・未追跡ファイル・検証結果をまとめ、秘密情報と実装者の判定を除外し、入力変更時の陳腐化を検出します。
+
 ## 1分で試す
 
 Python 3.10 以上の標準ライブラリを使います。キットのルートで以下を実行します。

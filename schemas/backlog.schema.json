@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit provider-neutral backlog snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "source", "complete", "issues"],
+  "properties": {
+    "version": {"const": 1},
+    "source": {"type": "string", "enum": ["fixture", "github"]},
+    "complete": {"type": "boolean"},
+    "incomplete_reasons": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "phase_order": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "state"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 1},
+          "title": {"type": "string", "minLength": 1},
+          "state": {"type": "string", "enum": ["open", "closed"]},
+          "labels": {
+            "type": "array",
+            "items": {"type": "string"}
+          },
+          "priority": {"type": ["string", "null"], "enum": ["P0", "P1", "P2", null]},
+          "milestone": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["number", "title"],
+            "properties": {
+              "number": {"type": "integer", "minimum": 1},
+              "title": {"type": "string"}
+            }
+          },
+          "phase": {"type": ["string", "null"]},
+          "assignees": {
+            "type": "array",
+            "items": {"type": "string"}
+          },
+          "status": {"type": ["string", "null"]},
+          "is_tracking": {"type": "boolean"},
+          "is_checkpoint": {"type": "boolean"},
+          "sub_issues_count": {"type": "integer", "minimum": 0},
+          "blocked_by": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {"type": "integer", "minimum": 1},
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id"],
+                  "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "repo": {"type": ["string", "null"]}
+                  }
+                }
+              ]
+            }
+          },
+          "linked_open_prs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["number"],
+              "properties": {
+                "number": {"type": "integer", "minimum": 1},
+                "title": {"type": "string"},
+                "head_ref": {"type": "string"},
+                "is_draft": {"type": "boolean"}
+              }
+            }
+          },
+          "already_implemented": {"type": "boolean"},
+          "claimed": {"type": "boolean"},
+          "group": {"type": ["string", "null"]}
+        }
+      }
+    }
+  }
+}

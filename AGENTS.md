@@ -8,7 +8,7 @@ When using this kit on a project, keep the kit root and the target root distinct
 | Inspect an unfamiliar project without changing it | [Assessment](skills/project-assessment/SKILL.md) |
 | Establish dependency or layer constraints | [Architecture](skills/architecture-guardrails/SKILL.md) |
 | Configure checks and produce evidence | [Gate](skills/verification-gate/SKILL.md) |
-| Plan and deliver an issue | [Delivery](skills/issue-driven-development/SKILL.md) |
+| Plan and deliver an issue (next, `#N`, resume, plan-only) via `tools/ticket_flow.py` | [Delivery](skills/issue-driven-development/SKILL.md) |
 | Review an implementation or design | [Review](skills/independent-review/SKILL.md) |
 | Check whether tests catch faults | [Test effectiveness](skills/test-effectiveness/SKILL.md) |
 | Analyze a consequential state machine | [Formal verification](skills/formal-verification/SKILL.md) |
