@@ -28,6 +28,7 @@ GUIDES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".github", ".gitlab-ci.ym
           "azure-pipelines.yml", "Jenkinsfile", "Makefile", "justfile", "scripts", FOLDER)
 
 
+from tools.installer import install_staged, recover_partial_install, validate_target_root
 from tools.php_discovery import discover_php
 
 
@@ -147,12 +148,15 @@ def render(root, inventory, requested):
 
 
 def install(root, files):
-    # Never merge into a pre-existing directory. Exclusive creation protects concurrent writers.
-    (root / FOLDER).mkdir()
-    for name, contents in files.items():
-        with (root / name).open("x", encoding="utf-8", newline="\n") as handle:
-            handle.write(contents)
+    outcome = install_staged(root, files)
+    for name in outcome["added"]:
         print("Added " + name)
+    if outcome["incomplete"]:
+        raise ValueError(
+            f"Incomplete install at {outcome['failed_path']}: {outcome['error']} "
+            f"(added={outcome['added']}, preserved={outcome['preserved']}). Run recover before retrying."
+        )
+    return outcome
 
 
 def _sha256_bytes(data):
@@ -259,24 +263,30 @@ def verify_plan_and_render(root, plan_data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("assess", "plan", "apply", "status"))
+    parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover"))
     parser.add_argument("target", type=Path, help="explicit local project directory")
     parser.add_argument("--check", action="append", default=[], help="candidate ID from assess (repeatable)")
     parser.add_argument("--scaffold-only", action="store_true", help="explicitly plan an empty scaffold gate")
     parser.add_argument("--plan-out", type=Path, help="write reviewed plan JSON outside target (for plan)")
-    parser.add_argument("--plan", type=Path, help="exact reviewed plan JSON (required for apply, optional for status)")
+    parser.add_argument("--plan", type=Path, help="exact reviewed plan JSON (required for apply, optional for status/recover)")
+    parser.add_argument("--apply", action="store_true", help="authorize file removal during recover")
     parser.add_argument("--receipt", type=Path, help="verify.py receipt JSON path for status")
     parser.add_argument("--approval", type=Path, help="approval JSON path for status")
     parser.add_argument("--require-approval", action="store_true", help="require policy approval for READY")
     parser.add_argument("--mandatory-check", action="append", default=[], help="mandatory check ID for status")
     args = parser.parse_args()
-    if args.action in ("assess", "status") and (args.check or args.scaffold_only or args.plan_out):
+    if args.action in ("assess", "status", "recover") and (args.check or args.scaffold_only or args.plan_out):
         parser.error("--check, --scaffold-only, and --plan-out apply only to plan")
-    if args.action == "apply" and (args.check or args.scaffold_only or args.plan_out):
+    if args.action == "apply" and (args.check or args.scaffold_only or args.plan_out or args.apply):
         parser.error("apply accepts --plan only; preview changes with plan first")
     root = args.target.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Expected a project directory")
+    if args.action == "recover":
+        root = validate_target_root(args.target, kit_root=KIT)
+        plan_data = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
+        print(json.dumps(recover_partial_install(root, plan_data=plan_data, apply=args.apply), indent=2))
+        return
     if args.action == "status":
         from tools.lifecycle import derive_adoption_state
 
@@ -297,9 +307,7 @@ def main():
     if args.action == "assess":
         print(json.dumps(data, indent=2))
         return
-    if root == KIT or root.parent == root or root == Path.home().resolve():
-        raise ValueError("Choose a target project separate from the kit, home and filesystem root.")
-
+    root = validate_target_root(args.target, kit_root=KIT)
     if args.action == "plan":
         plan_artifact, files = build_plan_artifact(root, data, args.check, scaffold_only=args.scaffold_only)
         print(f"Target: {root}")
