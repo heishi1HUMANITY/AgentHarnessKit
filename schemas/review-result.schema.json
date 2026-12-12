@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit independent review result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "review_kind",
+    "disposition",
+    "reviewer",
+    "binding",
+    "findings",
+    "read_only_verified"
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "review_kind": {"type": "string", "enum": ["design", "implementation", "re-review"]},
+    "disposition": {
+      "type": "string",
+      "enum": ["approved", "changes_requested", "insufficient_evidence"]
+    },
+    "reviewer_status": {"type": "string", "enum": ["available", "unavailable"]},
+    "reviewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "context_id", "read_only", "capabilities"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "kind": {"type": "string", "enum": ["independent_agent", "human", "self"]},
+        "context_id": {"type": "string", "minLength": 1},
+        "read_only": {"type": "boolean"},
+        "capabilities": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_sha"],
+      "properties": {
+        "base_sha": {"type": "string", "minLength": 1},
+        "plan_digest": {"type": ["string", "null"]},
+        "candidate_digest": {"type": ["string", "null"]},
+        "packet_digest": {"type": ["string", "null"]},
+        "checks_digest": {"type": ["string", "null"]}
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "fingerprint",
+          "severity",
+          "path",
+          "evidence",
+          "trigger",
+          "required_action",
+          "status"
+        ],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "fingerprint": {"type": "string", "minLength": 1},
+          "severity": {"type": "string", "enum": ["blocker", "major", "minor", "note"]},
+          "path": {"type": "string", "minLength": 1},
+          "line": {"type": ["integer", "null"], "minimum": 1},
+          "evidence": {"type": "string", "minLength": 1},
+          "trigger": {"type": "string", "minLength": 1},
+          "required_action": {"type": "string", "minLength": 1},
+          "status": {"type": "string", "enum": ["open", "resolved"]}
+        }
+      }
+    },
+    "read_only_verified": {"type": "boolean"},
+    "thread_id": {"type": ["string", "null"]},
+    "unanswered_questions": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "residual_risks": {
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  }
+}
