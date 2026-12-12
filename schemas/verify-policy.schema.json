@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit independent verification policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "mandatory_ids"],
+  "properties": {
+    "version": {"const": 1},
+    "mandatory_ids": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "expected_scope": {"type": ["string", "null"]},
+    "default_skip_policy": {
+      "type": "string",
+      "enum": ["forbid", "allow_partial"]
+    }
+  }
+}
