@@ -9,13 +9,20 @@ from tempfile import mkdtemp
 import unittest
 
 from tools.review_gate import (
+    bind_review_approval_to_head,
     capture_checkout_fingerprint,
     evaluate_review_gate,
     run_verification_loop,
+    validate_delivery_review_binding,
+    validate_delivery_verification,
     validate_review_result,
     verify_read_only_checkout,
 )
-from tools.review_packet import generate_review_packet
+from tools.review_packet import (
+    collect_git_snapshot,
+    compute_committed_candidate_digest,
+    generate_review_packet,
+)
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -41,11 +48,13 @@ def _rmtree_readonly(path):
         shutil.rmtree(path, onerror=handle)
 
 
-def _packet(kind="implementation", base_sha="base-1", plan_sha="plan-1", cand="cand-1", pkt="pkt-1", chk="chk-1"):
+def _packet(kind="implementation", base_sha="base-1", plan_sha="plan-1", cand="cand-1", pkt="pkt-1", chk="chk-1", head_sha="head-1"):
     return {
         "version": 1,
         "kind": kind,
         "base_sha": base_sha,
+        "head_sha": head_sha,
+        "working_tree_dirty": False,
         "plan_sha256": plan_sha if kind == "design" else None,
         "candidate_digest": cand,
         "packet_digest": pkt,
@@ -415,3 +424,251 @@ class ReviewGateTests(unittest.TestCase):
                     evaluate_review_gate(ok_res, pkt, **{kw: bad_val})
         for flag in ("--author-id", "--author-context", "--designer-id", "--designer-context"):
             invoke_cli("review", "validate", "--result", ok_res_path, "--packet", pkt_path, flag, "   ", code=1)
+
+    def test_delivery_head_binding_working_tree_mapping_and_verification_contract(self):
+        root = Path(mkdtemp(prefix="kit-revbind-"))
+        self.addCleanup(_rmtree_readonly, root)
+        out_dir = Path(mkdtemp(prefix="kit-revbind-out-"))
+        self.addCleanup(_rmtree_readonly, out_dir)
+
+        def git(*args):
+            proc = subprocess.run(["git", *args], cwd=str(root), capture_output=True, encoding="utf-8", errors="replace")
+            if proc.returncode != 0:
+                raise AssertionError(f"git {args} failed: {proc.stderr}")
+            return proc.stdout.strip()
+
+        def git_objects_snapshot():
+            obj_dir = root / ".git" / "objects"
+            return sorted(p.relative_to(obj_dir).as_posix() for p in obj_dir.rglob("*") if p.is_file())
+
+        git("init", "-b", "main")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "Tester")
+        git("config", "core.autocrlf", "true")
+        (root / "tests").mkdir()
+        (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "tests" / "test_ok.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (root / "app.py").write_bytes(b"VAL = 1\r\n")
+        git("add", ".")
+        git("commit", "-m", "init")
+        base_sha = git("rev-parse", "HEAD")
+
+        # Create clean feature commit A
+        git("checkout", "-b", "feat/issue-39")
+        (root / "app.py").write_bytes(b"VAL = 2\r\n")
+        git("add", "app.py")
+        git("commit", "-m", "feat: commit A")
+        head_a = git("rev-parse", "HEAD")
+
+        # Snapshot .git/objects and checkout before read-only packet/binding operations
+        objects_before = git_objects_snapshot()
+        fp_before = capture_checkout_fingerprint(root)
+
+        verif_a = run_verification_loop(root, mode="full", base_ref="main")
+        self.assertEqual(verif_a["status"], "PASS")
+        self.assertEqual(verif_a["base_sha"], base_sha)
+        self.assertEqual(verif_a["head_sha"], head_a)
+        self.assertFalse(verif_a["working_tree_dirty"])
+        self.assertTrue(verif_a["candidate_tree_digest"])
+
+        pkt_a = generate_review_packet(root, [39], ["AC1"], kind="implementation", base_ref="main", checks=verif_a)
+        self.assertEqual(pkt_a["candidate_digest"], verif_a["candidate_digest"])
+        self.assertEqual(pkt_a["candidate_tree_digest"], verif_a["candidate_tree_digest"])
+
+        # D3a: compute_committed_candidate_digest resolves short SHAs and symbolic refs to full SHAs
+        self.assertEqual(compute_committed_candidate_digest(root, base_sha[:7], head_a[:7]), pkt_a["candidate_digest"])
+        self.assertEqual(compute_committed_candidate_digest(root, "main", "HEAD"), pkt_a["candidate_digest"])
+
+        res_a = _result(
+            kind="implementation",
+            binding={
+                "base_sha": pkt_a["base_sha"],
+                "candidate_digest": pkt_a["candidate_digest"],
+                "packet_digest": pkt_a["packet_digest"],
+                "checks_digest": pkt_a["checks_digest"],
+            },
+        )
+        gate_a = evaluate_review_gate(res_a, pkt_a, author_id="author-1", author_context="ctx-author")
+        self.assertTrue(gate_a["passed"])
+        self.assertEqual(gate_a["head_sha"], head_a)
+        self.assertEqual(gate_a["reviewed_head_sha"], head_a)
+        self.assertFalse(gate_a["working_tree_dirty"])
+        self.assertEqual(gate_a["checks_status"], "PASS")
+        self.assertEqual(gate_a["head_binding"]["mode"], "committed_head")
+        self.assertIsNone(gate_a["head_binding"]["committed_tree_sha"])
+        self.assertTrue(validate_delivery_review_binding(gate_a, head_a, repo_root=root)["valid"])
+        self.assertTrue(validate_delivery_verification(verif_a, gate_a, head_a)["valid"])
+
+        # Clean-commit bind_review_approval_to_head enriches committed_tree_sha and stays valid
+        bound_a = bind_review_approval_to_head(root, gate_a, head_a)
+        self.assertTrue(bound_a["head_binding"]["committed_tree_sha"])
+        self.assertTrue(validate_delivery_review_binding(bound_a, head_a, repo_root=root)["valid"])
+
+        # Read-only check: zero .git/objects or checkout mutations
+        self.assertEqual(git_objects_snapshot(), objects_before)
+        self.assertTrue(verify_read_only_checkout(fp_before, capture_checkout_fingerprint(root)))
+
+        # D3e: forged committed_tree_sha with recomputed binding_digest fails live repo_root validation
+        from tools.review_gate import _compute_head_binding_digest
+
+        forged_tree = json.loads(json.dumps(bound_a))
+        forged_tree["head_binding"]["committed_tree_sha"] = "0" * 40
+        forged_tree["head_binding"]["binding_digest"] = _compute_head_binding_digest(forged_tree["head_binding"])
+        self.assertEqual(
+            validate_delivery_review_binding(forged_tree, head_a, repo_root=root)["reason"],
+            "head_tree_mismatch",
+        )
+
+        # D2: malformed packet.checks rejected by evaluate_review_gate; MISSING/FAIL rejected by delivery binding
+        for bad_checks in ({}, {"status": None}, {"status": "   "}, "PASS", None):
+            bad_pkt = dict(pkt_a, checks=bad_checks)
+            bad_gate = evaluate_review_gate(res_a, bad_pkt)
+            self.assertFalse(bad_gate["passed"], bad_checks)
+            self.assertEqual(bad_gate["reason"], "invalid_review_packet")
+
+        for non_pass in ("MISSING", "FAIL"):
+            np_pkt = dict(pkt_a, checks={"status": non_pass, "results": []})
+            np_gate = evaluate_review_gate(res_a, np_pkt)
+            self.assertTrue(np_gate["passed"])
+            self.assertEqual(np_gate["checks_status"], non_pass)
+            self.assertEqual(
+                validate_delivery_review_binding(np_gate, head_a)["reason"],
+                "review_checks_not_passing",
+            )
+            with self.assertRaises(ValueError):
+                bind_review_approval_to_head(root, np_gate, head_a)
+
+        # Synthetic packet without head_sha cannot pass delivery binding
+        no_head_pkt = _packet(kind="implementation", head_sha=None)
+        no_head_gate = evaluate_review_gate(_result(kind="implementation"), no_head_pkt)
+        self.assertIsNone(no_head_gate["head_sha"])
+        self.assertIsNone(no_head_gate["head_binding"])
+        self.assertEqual(validate_delivery_review_binding(no_head_gate, "head-1")["reason"], "missing_head_binding")
+
+        # Malformed optional packet fields rejected
+        for bad_override in (
+            {"head_sha": "   "},
+            {"working_tree_dirty": "true"},
+            {"candidate_tree_digest": ""},
+            {"working_tree_dirty": True, "candidate_tree_digest": None},
+        ):
+            bad_opt_pkt = dict(_packet(kind="implementation"), **bad_override)
+            self.assertEqual(evaluate_review_gate(_result(kind="implementation"), bad_opt_pkt)["reason"], "invalid_review_packet")
+
+        # Working-tree review (with CRLF under autocrlf=true + untracked file) -> bind to exact commit H
+        (root / "app.py").write_bytes(b"VAL = 3\r\n")
+        (root / "extra.py").write_bytes(b"EXTRA = 'ok'\r\n")
+        verif_wt = run_verification_loop(root, mode="full", base_ref="main")
+        self.assertTrue(verif_wt["working_tree_dirty"])
+        pkt_wt = generate_review_packet(root, [39], ["AC1"], kind="re-review", base_ref="main", checks=verif_wt)
+        self.assertTrue(pkt_wt["working_tree_dirty"])
+        self.assertEqual(pkt_wt["candidate_digest"], verif_wt["candidate_digest"])
+        res_wt = _result(
+            kind="re-review",
+            binding={
+                "base_sha": pkt_wt["base_sha"],
+                "candidate_digest": pkt_wt["candidate_digest"],
+                "packet_digest": pkt_wt["packet_digest"],
+                "checks_digest": pkt_wt["checks_digest"],
+            },
+        )
+        gate_wt = evaluate_review_gate(res_wt, pkt_wt, author_id="author-1", author_context="ctx-author")
+        self.assertTrue(gate_wt["passed"])
+        self.assertTrue(gate_wt["working_tree_dirty"])
+        self.assertIsNone(gate_wt["head_sha"])
+        self.assertIsNone(gate_wt["head_binding"])
+        self.assertEqual(validate_delivery_review_binding(gate_wt, head_a)["reason"], "working_tree_review_unmapped")
+
+        # Omitting reviewed untracked file before commit -> rejected (head_tree_mismatch)
+        git("checkout", "-b", "feat/partial")
+        git("add", "app.py")
+        git("commit", "-m", "partial commit missing extra.py")
+        head_partial = git("rev-parse", "HEAD")
+        with self.assertRaises(ValueError) as ctx_partial:
+            bind_review_approval_to_head(root, gate_wt, head_partial)
+        self.assertIn("head_tree_mismatch", str(ctx_partial.exception))
+
+        # Modifying reviewed file before commit -> rejected (head_tree_mismatch)
+        git("checkout", "feat/issue-39")
+        git("checkout", "-b", "feat/modified")
+        (root / "app.py").write_bytes(b"VAL = 3\r\n")
+        (root / "extra.py").write_bytes(b"EXTRA = 'tampered'\r\n")
+        git("add", "app.py", "extra.py")
+        git("commit", "-m", "modified commit")
+        head_modified = git("rev-parse", "HEAD")
+        with self.assertRaises(ValueError) as ctx_mod:
+            bind_review_approval_to_head(root, gate_wt, head_modified)
+        self.assertIn("head_tree_mismatch", str(ctx_mod.exception))
+
+        # Unrelated orphan branch (base_sha not ancestor) -> rejected (base_sha_not_ancestor)
+        git("checkout", "--orphan", "orphan-branch")
+        git("rm", "-rf", "--cached", ".")
+        (root / "orphan.txt").write_text("unrelated\n", encoding="utf-8")
+        git("add", "orphan.txt")
+        git("commit", "-m", "orphan")
+        head_orphan = git("rev-parse", "HEAD")
+        with self.assertRaises(ValueError) as ctx_orphan:
+            bind_review_approval_to_head(root, gate_wt, head_orphan)
+        self.assertIn("base_sha_not_ancestor", str(ctx_orphan.exception))
+        (root / "orphan.txt").unlink(missing_ok=True)
+
+        # Clean review gate_a cannot be bound to a different commit head_modified
+        with self.assertRaises(ValueError) as ctx_remap:
+            bind_review_approval_to_head(root, gate_a, head_modified)
+        self.assertIn("review_head_sha_mismatch", str(ctx_remap.exception))
+
+        # Exact working-tree commit -> succeeds and validates live against repo_root
+        git("checkout", "-f", "feat/issue-39")
+        (root / "app.py").write_bytes(b"VAL = 3\r\n")
+        (root / "extra.py").write_bytes(b"EXTRA = 'ok'\r\n")
+        git("add", "app.py", "extra.py")
+        git("commit", "-m", "exact reviewed working tree")
+        head_exact = git("rev-parse", "HEAD")
+
+        bound_wt = bind_review_approval_to_head(root, gate_wt, head_exact)
+        self.assertEqual(bound_wt["head_sha"], head_exact)
+        self.assertEqual(bound_wt["head_binding"]["mode"], "working_tree_to_commit")
+        self.assertTrue(validate_delivery_review_binding(bound_wt, head_exact, repo_root=root)["valid"])
+        self.assertEqual(validate_delivery_review_binding(bound_wt, head_modified, repo_root=root)["reason"], "review_head_sha_mismatch")
+
+        # Verification accepts both working-tree receipt and fresh clean-commit receipt on head_exact
+        verif_exact = run_verification_loop(root, mode="full", base_ref="main")
+        self.assertTrue(validate_delivery_verification(verif_wt, bound_wt, head_exact)["valid"])
+        self.assertTrue(validate_delivery_verification(verif_exact, bound_wt, head_exact)["valid"])
+
+        # D3c: verification negative cases (exit_code, non-bool dirty, blank fields, dirty-branch mismatch)
+        self.assertEqual(
+            validate_delivery_verification(dict(verif_exact, exit_code=1), bound_wt, head_exact)["reason"],
+            "verification_not_passing",
+        )
+        self.assertEqual(
+            validate_delivery_verification(dict(verif_exact, working_tree_dirty="no"), bound_wt, head_exact)["reason"],
+            "invalid_verification_field",
+        )
+        for opt_k in ("head_sha", "base_sha", "checks_digest", "candidate_tree_digest"):
+            self.assertEqual(
+                validate_delivery_verification(dict(verif_exact, **{opt_k: "   "}), bound_wt, head_exact)["reason"],
+                "invalid_verification_field",
+                opt_k,
+            )
+        self.assertEqual(
+            validate_delivery_verification(dict(verif_wt, working_tree_dirty=False), bound_wt, head_exact)["reason"],
+            "verification_working_tree_mismatch",
+        )
+        self.assertEqual(
+            validate_delivery_verification(dict(verif_exact, working_tree_dirty=True), bound_wt, head_exact)["reason"],
+            "verification_working_tree_dirty",
+        )
+
+        # CLI review bind-head positive & negative
+        wt_approval_path = out_dir / "gate-wt.json"
+        bound_out_path = out_dir / "bound-wt.json"
+        wt_approval_path.write_text(json.dumps(gate_wt), encoding="utf-8")
+        invoke_cli("review", "bind-head", "--approval", wt_approval_path, "--repo-root", root, "--head", head_exact, "--out", bound_out_path)
+        cli_bound = json.loads(bound_out_path.read_text(encoding="utf-8"))
+        self.assertEqual(cli_bound["head_sha"], head_exact)
+        self.assertEqual(cli_bound["head_binding"]["mode"], "working_tree_to_commit")
+        invoke_cli("review", "bind-head", "--approval", wt_approval_path, "--repo-root", root, "--head", head_modified, code=1)

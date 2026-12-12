@@ -1,6 +1,7 @@
 """Enforceable independent design review, implementation review, re-review, and verification loops."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -11,10 +12,16 @@ import sys
 from tools.review_packet import (
     FORBIDDEN_VERDICT_KEYS,
     collect_git_snapshot,
+    compute_commit_tree_digest,
+    compute_committed_candidate_digest,
+    compute_snapshot_candidate_digest,
+    is_ancestor_commit,
     verify_packet_freshness,
 )
 
 REVIEW_KINDS = ("design", "implementation", "re-review")
+DELIVERY_REVIEW_KINDS = ("implementation", "re-review")
+HEAD_BINDING_MODES = ("committed_head", "working_tree_to_commit")
 DISPOSITIONS = ("approved", "changes_requested", "insufficient_evidence")
 REVIEWER_KINDS = ("independent_agent", "human", "self")
 SEVERITIES = ("blocker", "major", "minor", "note")
@@ -40,6 +47,60 @@ def _norm_opt_identity(value, field_name):
 def _canonical_digest(obj):
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_head_binding_digest(binding_body):
+    return _canonical_digest({
+        "mode": binding_body["mode"],
+        "base_sha": binding_body["base_sha"],
+        "reviewed_head_sha": binding_body["reviewed_head_sha"],
+        "head_sha": binding_body["head_sha"],
+        "candidate_digest": binding_body["candidate_digest"],
+        "packet_digest": binding_body["packet_digest"],
+        "checks_digest": binding_body["checks_digest"],
+        "reviewer_id": binding_body["reviewer_id"],
+        "reviewer_context": binding_body["reviewer_context"],
+        "candidate_tree_digest": binding_body["candidate_tree_digest"],
+        "committed_tree_sha": binding_body["committed_tree_sha"],
+        "committed_tree_digest": binding_body["committed_tree_digest"],
+        "committed_candidate_digest": binding_body["committed_candidate_digest"],
+        "verified": binding_body["verified"],
+    })
+
+
+def _build_head_binding(
+    mode,
+    base_sha,
+    reviewed_head_sha,
+    head_sha,
+    candidate_digest,
+    packet_digest,
+    checks_digest,
+    reviewer_id,
+    reviewer_context,
+    candidate_tree_digest,
+    committed_tree_sha,
+    committed_tree_digest,
+    committed_candidate_digest,
+):
+    body = {
+        "mode": mode,
+        "base_sha": base_sha,
+        "reviewed_head_sha": reviewed_head_sha,
+        "head_sha": head_sha,
+        "candidate_digest": candidate_digest,
+        "packet_digest": packet_digest,
+        "checks_digest": checks_digest,
+        "reviewer_id": reviewer_id,
+        "reviewer_context": reviewer_context,
+        "candidate_tree_digest": candidate_tree_digest,
+        "committed_tree_sha": committed_tree_sha,
+        "committed_tree_digest": committed_tree_digest,
+        "committed_candidate_digest": committed_candidate_digest,
+        "verified": True,
+    }
+    body["binding_digest"] = _compute_head_binding_digest(body)
+    return body
 
 
 def validate_review_result(result):
@@ -229,6 +290,22 @@ def evaluate_review_gate(
         for key in ("candidate_digest", "packet_digest", "checks_digest"):
             if not _is_nonempty_str(packet.get(key)):
                 pkt_errors.append(f"packet.{key} must be a non-empty string for {kind} review.")
+        if "head_sha" in packet and packet["head_sha"] is not None and not _is_nonempty_str(packet["head_sha"]):
+            pkt_errors.append("packet.head_sha must be a non-empty string or null.")
+        if "working_tree_dirty" in packet and type(packet["working_tree_dirty"]) is not bool:
+            pkt_errors.append("packet.working_tree_dirty must be a boolean.")
+        if (
+            "candidate_tree_digest" in packet
+            and packet["candidate_tree_digest"] is not None
+            and not _is_nonempty_str(packet["candidate_tree_digest"])
+        ):
+            pkt_errors.append("packet.candidate_tree_digest must be a non-empty string or null.")
+        if packet.get("working_tree_dirty") is True and not _is_nonempty_str(packet.get("candidate_tree_digest")):
+            pkt_errors.append("packet.candidate_tree_digest must be a non-empty string when working_tree_dirty is True.")
+        if "checks" in packet:
+            pkt_checks = packet["checks"]
+            if not isinstance(pkt_checks, dict) or not _is_nonempty_str(pkt_checks.get("status")):
+                pkt_errors.append("packet.checks must be an object with a non-empty string status when provided.")
     if pkt_errors:
         return {"status": "BLOCKED", "reason": "invalid_review_packet", "errors": pkt_errors, "passed": False}
 
@@ -336,14 +413,467 @@ def evaluate_review_gate(
             "passed": False,
         }
 
+    if kind == "design":
+        return {
+            "status": "APPROVED",
+            "review_kind": kind,
+            "reviewer_id": reviewer["id"],
+            "reviewer_context": reviewer["context_id"],
+            "base_sha": packet["base_sha"],
+            "plan_digest": binding["plan_digest"],
+            "packet_digest": packet.get("packet_digest"),
+            "candidate_digest": binding["plan_digest"],
+            "thread_id": result.get("thread_id"),
+            "passed": True,
+        }
+
+    reviewed_head_sha = _norm_str(packet.get("head_sha"))
+    working_tree_dirty = bool(packet.get("working_tree_dirty", False))
+    candidate_tree_digest = _norm_str(packet.get("candidate_tree_digest"))
+    checks_status = packet["checks"]["status"].strip() if "checks" in packet else None
+
+    if not working_tree_dirty and reviewed_head_sha is not None:
+        head_sha = reviewed_head_sha
+        head_binding = _build_head_binding(
+            mode="committed_head",
+            base_sha=packet["base_sha"],
+            reviewed_head_sha=reviewed_head_sha,
+            head_sha=reviewed_head_sha,
+            candidate_digest=binding["candidate_digest"],
+            packet_digest=binding["packet_digest"],
+            checks_digest=binding["checks_digest"],
+            reviewer_id=reviewer["id"],
+            reviewer_context=reviewer["context_id"],
+            candidate_tree_digest=candidate_tree_digest,
+            committed_tree_sha=None,
+            committed_tree_digest=candidate_tree_digest,
+            committed_candidate_digest=binding["candidate_digest"],
+        )
+    else:
+        head_sha = None
+        head_binding = None
+
     return {
         "status": "APPROVED",
         "review_kind": kind,
         "reviewer_id": reviewer["id"],
         "reviewer_context": reviewer["context_id"],
-        "candidate_digest": binding["plan_digest"] if kind == "design" else binding["candidate_digest"],
+        "base_sha": packet["base_sha"],
+        "candidate_digest": binding["candidate_digest"],
+        "packet_digest": binding["packet_digest"],
+        "checks_digest": binding["checks_digest"],
+        "checks_status": checks_status,
+        "reviewed_head_sha": reviewed_head_sha,
+        "working_tree_dirty": working_tree_dirty,
+        "candidate_tree_digest": candidate_tree_digest,
+        "head_sha": head_sha,
+        "head_binding": head_binding,
+        "thread_id": result.get("thread_id"),
         "passed": True,
     }
+
+
+def bind_review_approval_to_head(repo_root, review_approval, head_sha):
+    """Cryptographically bind an approved implementation/re-review decision to a committed Git head."""
+    if not isinstance(review_approval, dict):
+        raise ValueError("head_binding_rejected: review_approval must be an object.")
+    if review_approval.get("passed") is not True or review_approval.get("status") != "APPROVED":
+        raise ValueError("head_binding_rejected: review_approval_required")
+    kind = review_approval.get("review_kind")
+    if kind not in DELIVERY_REVIEW_KINDS:
+        raise ValueError(f"head_binding_rejected: invalid_review_kind ({kind!r})")
+    for req in ("reviewer_id", "reviewer_context", "base_sha", "candidate_digest", "packet_digest", "checks_digest"):
+        if not _is_nonempty_str(review_approval.get(req)):
+            raise ValueError(f"head_binding_rejected: missing_review_binding ({req})")
+    checks_status = review_approval.get("checks_status")
+    if checks_status is not None and checks_status != "PASS":
+        raise ValueError(f"head_binding_rejected: review_checks_not_passing ({checks_status!r})")
+    if type(review_approval.get("working_tree_dirty")) is not bool:
+        raise ValueError("head_binding_rejected: working_tree_dirty must be a boolean.")
+    reviewed_head_sha = _norm_str(review_approval.get("reviewed_head_sha"))
+    if reviewed_head_sha is None:
+        raise ValueError("head_binding_rejected: missing_reviewed_head_sha")
+    if not _is_nonempty_str(head_sha):
+        raise ValueError("head_binding_rejected: head_sha must be a non-empty string.")
+
+    try:
+        commit_info = compute_commit_tree_digest(repo_root, head_sha)
+    except ValueError as exc:
+        raise ValueError(f"head_binding_rejected: invalid_head_commit ({exc})") from exc
+
+    resolved_head = commit_info["commit_sha"]
+    base_sha = review_approval["base_sha"]
+    if not is_ancestor_commit(repo_root, base_sha, resolved_head):
+        raise ValueError(
+            f"head_binding_rejected: base_sha_not_ancestor ({base_sha} is not an ancestor of {resolved_head})"
+        )
+
+    committed_cand = compute_committed_candidate_digest(repo_root, base_sha, resolved_head)
+    candidate_tree_digest = _norm_str(review_approval.get("candidate_tree_digest"))
+
+    if review_approval["working_tree_dirty"]:
+        if candidate_tree_digest is None:
+            raise ValueError("head_binding_rejected: missing_candidate_tree_digest")
+        if commit_info["tree_digest"] != candidate_tree_digest:
+            raise ValueError(
+                "head_binding_rejected: head_tree_mismatch (committed head tree does not match reviewed working tree)"
+            )
+        mode = "working_tree_to_commit"
+    else:
+        if resolved_head != reviewed_head_sha:
+            raise ValueError(
+                f"head_binding_rejected: review_head_sha_mismatch (reviewed={reviewed_head_sha}, target={resolved_head})"
+            )
+        if committed_cand != review_approval["candidate_digest"]:
+            raise ValueError(
+                "head_binding_rejected: candidate_digest_mismatch (committed head does not match reviewed candidate)"
+            )
+        if candidate_tree_digest is not None and commit_info["tree_digest"] != candidate_tree_digest:
+            raise ValueError(
+                "head_binding_rejected: head_tree_mismatch (committed head tree does not match packet candidate_tree_digest)"
+            )
+        mode = "committed_head"
+
+    head_binding = _build_head_binding(
+        mode=mode,
+        base_sha=base_sha,
+        reviewed_head_sha=reviewed_head_sha,
+        head_sha=resolved_head,
+        candidate_digest=review_approval["candidate_digest"],
+        packet_digest=review_approval["packet_digest"],
+        checks_digest=review_approval["checks_digest"],
+        reviewer_id=review_approval["reviewer_id"],
+        reviewer_context=review_approval["reviewer_context"],
+        candidate_tree_digest=candidate_tree_digest,
+        committed_tree_sha=commit_info["tree_sha"],
+        committed_tree_digest=commit_info["tree_digest"],
+        committed_candidate_digest=committed_cand,
+    )
+    bound = copy.deepcopy(review_approval)
+    bound["head_sha"] = resolved_head
+    bound["head_binding"] = head_binding
+    return bound
+
+
+def validate_delivery_review_binding(review_approval, expected_head_sha, repo_root=None):
+    """Validate that a delivery review approval is bound to expected_head_sha (and live Git if repo_root given)."""
+    if not _is_nonempty_str(expected_head_sha):
+        return {"valid": False, "reason": "expected_head_sha_required", "errors": ["expected_head_sha must be a non-empty string."]}
+    if not isinstance(review_approval, dict) or review_approval.get("passed") is not True or review_approval.get("status") != "APPROVED":
+        return {"valid": False, "reason": "review_approval_required", "errors": ["Valid APPROVED review gate decision is required."]}
+
+    kind = review_approval.get("review_kind")
+    if kind not in DELIVERY_REVIEW_KINDS:
+        return {
+            "valid": False,
+            "reason": "invalid_review_kind",
+            "errors": [f"Delivery requires implementation or re-review approval, got {kind!r}."],
+        }
+
+    missing = [
+        key
+        for key in ("reviewer_id", "reviewer_context", "base_sha", "candidate_digest", "packet_digest", "checks_digest")
+        if not _is_nonempty_str(review_approval.get(key))
+    ]
+    if missing:
+        return {
+            "valid": False,
+            "reason": "missing_review_binding",
+            "errors": ["Review approval missing required delivery binding fields: " + ", ".join(missing)],
+        }
+
+    checks_status = review_approval.get("checks_status")
+    if checks_status is not None and checks_status != "PASS":
+        return {
+            "valid": False,
+            "reason": "review_checks_not_passing",
+            "errors": [f"Reviewed packet checks status must be PASS, got {checks_status!r}."],
+        }
+
+    if type(review_approval.get("working_tree_dirty")) is not bool:
+        return {
+            "valid": False,
+            "reason": "invalid_head_binding",
+            "errors": ["review_approval.working_tree_dirty must be a boolean."],
+        }
+    working_tree_dirty = review_approval["working_tree_dirty"]
+
+    hb = review_approval.get("head_binding")
+    if working_tree_dirty and hb is None:
+        return {
+            "valid": False,
+            "reason": "working_tree_review_unmapped",
+            "errors": ["Review began on a dirty working tree and has no verifiable mapping to a committed head."],
+        }
+
+    head_sha = review_approval.get("head_sha")
+    if not _is_nonempty_str(head_sha) or not isinstance(hb, dict):
+        return {
+            "valid": False,
+            "reason": "missing_head_binding",
+            "errors": ["Review approval must carry non-empty head_sha and verified head_binding."],
+        }
+
+    hb_errors = []
+    if hb.get("verified") is not True:
+        hb_errors.append("head_binding.verified must be True.")
+    expected_mode = "working_tree_to_commit" if working_tree_dirty else "committed_head"
+    if hb.get("mode") != expected_mode:
+        hb_errors.append(f"head_binding.mode must be {expected_mode!r}, got {hb.get('mode')!r}.")
+    if not _is_nonempty_str(review_approval.get("reviewed_head_sha")):
+        hb_errors.append("review_approval.reviewed_head_sha must be a non-empty string.")
+    if not _is_nonempty_str(hb.get("head_sha")):
+        hb_errors.append("head_binding.head_sha must be a non-empty string.")
+    elif hb["head_sha"] != head_sha:
+        hb_errors.append("head_binding.head_sha does not match review_approval.head_sha.")
+
+    for field in (
+        "base_sha",
+        "reviewed_head_sha",
+        "candidate_digest",
+        "packet_digest",
+        "checks_digest",
+        "reviewer_id",
+        "reviewer_context",
+        "candidate_tree_digest",
+    ):
+        if hb.get(field) != review_approval.get(field):
+            hb_errors.append(f"head_binding.{field} does not match review_approval.{field}.")
+
+    if expected_mode == "committed_head":
+        if hb.get("head_sha") != hb.get("reviewed_head_sha"):
+            hb_errors.append("committed_head binding requires head_sha == reviewed_head_sha.")
+        if hb.get("committed_candidate_digest") != review_approval["candidate_digest"]:
+            hb_errors.append("committed_head binding requires committed_candidate_digest == candidate_digest.")
+        if hb.get("committed_tree_sha") is not None and not _is_nonempty_str(hb.get("committed_tree_sha")):
+            hb_errors.append("committed_tree_sha must be a non-empty string or null.")
+        if hb.get("committed_tree_digest") is not None and not _is_nonempty_str(hb.get("committed_tree_digest")):
+            hb_errors.append("committed_tree_digest must be a non-empty string or null.")
+        if review_approval.get("candidate_tree_digest") is not None:
+            if hb.get("committed_tree_digest") != review_approval.get("candidate_tree_digest"):
+                hb_errors.append("committed_tree_digest does not match candidate_tree_digest.")
+    else:
+        if not _is_nonempty_str(hb.get("committed_tree_sha")):
+            hb_errors.append("working_tree_to_commit binding requires non-empty committed_tree_sha.")
+        if not _is_nonempty_str(hb.get("committed_candidate_digest")):
+            hb_errors.append("working_tree_to_commit binding requires non-empty committed_candidate_digest.")
+        if not _is_nonempty_str(hb.get("candidate_tree_digest")):
+            hb_errors.append("working_tree_to_commit binding requires non-empty candidate_tree_digest.")
+        elif hb.get("committed_tree_digest") != hb.get("candidate_tree_digest"):
+            hb_errors.append("working_tree_to_commit committed_tree_digest does not match candidate_tree_digest.")
+
+    required_hb_keys = (
+        "mode",
+        "base_sha",
+        "reviewed_head_sha",
+        "head_sha",
+        "candidate_digest",
+        "packet_digest",
+        "checks_digest",
+        "reviewer_id",
+        "reviewer_context",
+        "candidate_tree_digest",
+        "committed_tree_sha",
+        "committed_tree_digest",
+        "committed_candidate_digest",
+        "verified",
+    )
+    if all(k in hb for k in required_hb_keys):
+        expected_digest = _compute_head_binding_digest(hb)
+        if hb.get("binding_digest") != expected_digest:
+            hb_errors.append("head_binding.binding_digest verification failed (tampered or malformed).")
+    else:
+        hb_errors.append("head_binding is missing required fields.")
+
+    if hb_errors:
+        return {"valid": False, "reason": "invalid_head_binding", "errors": hb_errors}
+
+    if head_sha != expected_head_sha or hb["head_sha"] != expected_head_sha:
+        return {
+            "valid": False,
+            "reason": "review_head_sha_mismatch",
+            "errors": [f"Review approval head_sha ({head_sha}) does not match expected_head_sha ({expected_head_sha})."],
+        }
+
+    if repo_root is not None:
+        try:
+            commit_info = compute_commit_tree_digest(repo_root, expected_head_sha)
+        except ValueError as exc:
+            return {"valid": False, "reason": "invalid_head_commit", "errors": [str(exc)]}
+        if commit_info["commit_sha"] != expected_head_sha:
+            return {
+                "valid": False,
+                "reason": "review_head_sha_mismatch",
+                "errors": [f"Resolved commit SHA ({commit_info['commit_sha']}) does not match expected_head_sha ({expected_head_sha})."],
+            }
+        if not is_ancestor_commit(repo_root, review_approval["base_sha"], expected_head_sha):
+            return {
+                "valid": False,
+                "reason": "base_sha_not_ancestor",
+                "errors": [f"base_sha ({review_approval['base_sha']}) is not an ancestor of {expected_head_sha}."],
+            }
+        if hb.get("committed_tree_sha") is not None and hb["committed_tree_sha"] != commit_info["tree_sha"]:
+            return {
+                "valid": False,
+                "reason": "head_tree_mismatch",
+                "errors": [
+                    f"head_binding.committed_tree_sha ({hb['committed_tree_sha']}) does not match commit tree ({commit_info['tree_sha']})."
+                ],
+            }
+        if hb.get("candidate_tree_digest") is not None and hb["candidate_tree_digest"] != commit_info["tree_digest"]:
+            return {
+                "valid": False,
+                "reason": "head_tree_mismatch",
+                "errors": ["Committed head tree digest does not match reviewed candidate_tree_digest."],
+            }
+        if hb.get("committed_tree_digest") is not None and hb["committed_tree_digest"] != commit_info["tree_digest"]:
+            return {
+                "valid": False,
+                "reason": "head_tree_mismatch",
+                "errors": ["Committed head tree digest does not match head_binding.committed_tree_digest."],
+            }
+        try:
+            live_committed_cand = compute_committed_candidate_digest(
+                repo_root, review_approval["base_sha"], expected_head_sha
+            )
+        except ValueError as exc:
+            return {"valid": False, "reason": "candidate_digest_mismatch", "errors": [str(exc)]}
+        if live_committed_cand != hb["committed_candidate_digest"] or (
+            expected_mode == "committed_head" and live_committed_cand != review_approval["candidate_digest"]
+        ):
+            return {
+                "valid": False,
+                "reason": "candidate_digest_mismatch",
+                "errors": ["Committed head candidate_digest does not match reviewed candidate."],
+            }
+
+    return {"valid": True, "reason": None, "errors": []}
+
+
+def validate_delivery_verification(verification, review_approval, expected_head_sha):
+    """Validate that a local verification receipt passed and matches the delivery-bound review and head."""
+    if not isinstance(verification, dict) or not verification:
+        return {"valid": False, "reason": "verification_required", "errors": ["Passing verification receipt is required."]}
+    if verification.get("status") != "PASS":
+        return {
+            "valid": False,
+            "reason": "verification_not_passing",
+            "errors": [f"Verification status must be PASS, got {verification.get('status')!r}."],
+        }
+    if "exit_code" in verification and verification["exit_code"] is not None:
+        if type(verification["exit_code"]) is not int or verification["exit_code"] != 0:
+            return {
+                "valid": False,
+                "reason": "verification_not_passing",
+                "errors": [f"Verification exit_code must be 0 when provided, got {verification['exit_code']!r}."],
+            }
+    if not _is_nonempty_str(verification.get("candidate_digest")):
+        return {
+            "valid": False,
+            "reason": "verification_candidate_mismatch",
+            "errors": ["Verification receipt requires non-empty candidate_digest."],
+        }
+    if "working_tree_dirty" in verification and verification["working_tree_dirty"] is not None:
+        if type(verification["working_tree_dirty"]) is not bool:
+            return {
+                "valid": False,
+                "reason": "invalid_verification_field",
+                "errors": ["verification.working_tree_dirty must be a boolean when provided."],
+            }
+    for opt_field in ("head_sha", "base_sha", "checks_digest", "candidate_tree_digest"):
+        if opt_field in verification and verification[opt_field] is not None:
+            if not _is_nonempty_str(verification[opt_field]):
+                return {
+                    "valid": False,
+                    "reason": "invalid_verification_field",
+                    "errors": [f"verification.{opt_field} must be a non-empty string when provided."],
+                }
+
+    hb = review_approval.get("head_binding") if isinstance(review_approval, dict) else None
+    mode = hb.get("mode") if isinstance(hb, dict) else "committed_head"
+    verif_cand = verification["candidate_digest"]
+    verif_dirty = verification.get("working_tree_dirty")
+    verif_head = verification.get("head_sha")
+
+    if mode == "working_tree_to_commit":
+        committed_cand = hb.get("committed_candidate_digest")
+        wt_cand = review_approval.get("candidate_digest")
+        if verif_cand == committed_cand:
+            if verif_dirty is True:
+                return {
+                    "valid": False,
+                    "reason": "verification_working_tree_dirty",
+                    "errors": ["Verification bound to committed head cannot have working_tree_dirty=True."],
+                }
+            if verif_head is not None and verif_head != expected_head_sha:
+                return {
+                    "valid": False,
+                    "reason": "verification_head_sha_mismatch",
+                    "errors": [f"Verification head_sha ({verif_head}) does not match expected_head_sha ({expected_head_sha})."],
+                }
+        elif verif_cand == wt_cand:
+            if verif_dirty is False:
+                return {
+                    "valid": False,
+                    "reason": "verification_working_tree_mismatch",
+                    "errors": ["Working-tree verification receipt cannot have working_tree_dirty=False."],
+                }
+            if verif_head is not None and verif_head != review_approval.get("reviewed_head_sha"):
+                return {
+                    "valid": False,
+                    "reason": "verification_head_sha_mismatch",
+                    "errors": [
+                        f"Verification head_sha ({verif_head}) does not match reviewed_head_sha ({review_approval.get('reviewed_head_sha')})."
+                    ],
+                }
+        else:
+            return {
+                "valid": False,
+                "reason": "verification_candidate_mismatch",
+                "errors": ["Verification candidate_digest matches neither the reviewed working tree nor the mapped committed head."],
+            }
+    else:
+        if verif_cand != review_approval.get("candidate_digest"):
+            return {
+                "valid": False,
+                "reason": "verification_candidate_mismatch",
+                "errors": ["Verification candidate_digest does not match approved review candidate_digest."],
+            }
+        if verif_dirty is True:
+            return {
+                "valid": False,
+                "reason": "verification_working_tree_dirty",
+                "errors": ["Verification for committed_head review cannot have working_tree_dirty=True."],
+            }
+        if verif_head is not None and verif_head != expected_head_sha:
+            return {
+                "valid": False,
+                "reason": "verification_head_sha_mismatch",
+                "errors": [f"Verification head_sha ({verif_head}) does not match expected_head_sha ({expected_head_sha})."],
+            }
+
+    if verification.get("base_sha") is not None and verification["base_sha"] != review_approval.get("base_sha"):
+        return {
+            "valid": False,
+            "reason": "verification_base_sha_mismatch",
+            "errors": ["Verification base_sha does not match approved review base_sha."],
+        }
+    if verification.get("checks_digest") is not None and verification["checks_digest"] != review_approval.get("checks_digest"):
+        return {
+            "valid": False,
+            "reason": "verification_checks_digest_mismatch",
+            "errors": ["Verification checks_digest does not match approved review checks_digest."],
+        }
+    if verification.get("candidate_tree_digest") is not None:
+        expected_tree = review_approval.get("candidate_tree_digest") or (hb.get("committed_tree_digest") if isinstance(hb, dict) else None)
+        if expected_tree is not None and verification["candidate_tree_digest"] != expected_tree:
+            return {
+                "valid": False,
+                "reason": "verification_tree_mismatch",
+                "errors": ["Verification candidate_tree_digest does not match approved review tree digest."],
+            }
+
+    return {"valid": True, "reason": None, "errors": []}
 
 
 def capture_checkout_fingerprint(repo_root):
@@ -389,19 +919,15 @@ def run_verification_loop(repo_root, mode="full", modules=None, base_ref="main")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(cmd, cwd=str(root), env=env, capture_output=True, encoding="utf-8", errors="replace")
     snap = collect_git_snapshot(root, base_ref=base_ref)
-    candidate_digest = _canonical_digest({
-        "base_sha": snap["base_sha"],
-        "head_sha": snap["head_sha"],
-        "diff_sha256": snap["diff_sha256"],
-        "untracked": [
-            {"path": item["path"], "sha256": item["sha256"]}
-            for item in snap["untracked_additions"]
-        ],
-    })
+    candidate_digest = compute_snapshot_candidate_digest(snap)
     return {
         "mode": mode,
         "status": "PASS" if proc.returncode == 0 else "FAIL",
         "exit_code": proc.returncode,
         "command": cmd,
+        "base_sha": snap["base_sha"],
+        "head_sha": snap["head_sha"],
+        "working_tree_dirty": snap["working_tree_dirty"],
+        "candidate_tree_digest": snap["candidate_tree_digest"],
         "candidate_digest": candidate_digest,
     }

@@ -132,7 +132,7 @@ class Phase0CheckpointTests(unittest.TestCase):
         advance_stage(st_impl_auth, "preflight", {"base_sha": base_sha, "acceptance_criteria": ["AC1"], "baseline_checks": {"status": "PASS"}, "verification_plan": "unittest"})
         advance_stage(st_impl_auth, "design_review", self._design_pair(base_sha, st_impl_auth["stages"]["preflight"]["plan_digest"]))
         advance_stage(st_impl_auth, "implement", {"eligibility_rechecked": True, "branch": "feat/issue-19-auth", "candidate_digest": "c1", "verification": {"status": "PASS", "candidate_digest": "c1"}})
-        auth_pkt = {"version": 1, "kind": "implementation", "base_sha": base_sha, "candidate_digest": "c1", "packet_digest": "p1", "checks_digest": "chk1", "implementer_verdict_excluded": True}
+        auth_pkt = {"version": 1, "kind": "implementation", "base_sha": base_sha, "head_sha": "h99", "working_tree_dirty": False, "candidate_digest": "c1", "packet_digest": "p1", "checks_digest": "chk1", "implementer_verdict_excluded": True}
         auth_res = {
             "version": 1,
             "review_kind": "implementation",
@@ -223,7 +223,18 @@ class Phase0CheckpointTests(unittest.TestCase):
             "read_only_verified": True,
             "thread_id": "cp-thread-19",
         }
-        self.assertTrue(evaluate_review_gate(rev_v2, pkt_v2, prior_results=[rev_v1])["passed"])
+        gate_v2 = evaluate_review_gate(
+            rev_v2,
+            pkt_v2,
+            author_id="author-1",
+            author_context="ctx-1",
+            designer_id="designer-1",
+            designer_context="ctx-1",
+            prior_results=[rev_v1],
+        )
+        self.assertTrue(gate_v2["passed"])
+        self.assertTrue(gate_v2["working_tree_dirty"])
+        self.assertIsNone(gate_v2["head_sha"])
         advance_stage(st, "re_review", {"review_result": rev_v2, "review_packet": pkt_v2})
 
         # PR, CI failure -> Stage 6/7 loop, then CI pass -> merge authority check -> Stage 8/9 completion
@@ -243,31 +254,130 @@ class Phase0CheckpointTests(unittest.TestCase):
         body = render_pr_body([19], ["AC1"], {"status": "PASS", "command": ["unittest"]}, "approved")
         pr = prepare_or_open_pr(tracker, branch, "main", head_sha, "feat(#19)", body, apply=True)
 
+        # Unmapped working-tree approval (dirty_user_note.txt not in commit) cannot merge
+        ci_pass_old = wait_for_required_ci(lambda _p, _a: {"head_sha": head_sha, "checks": [{"name": "u", "status": "PASS"}]}, pr["number"], head_sha)
+        blocked_dirty = execute_authorized_merge(
+            tracker,
+            pr["number"],
+            head_sha,
+            gate_v2,
+            ci_pass_old,
+            authorization="merge",
+            issue_ids=[19],
+            verification={"status": "PASS", "candidate_digest": pkt_v2["candidate_digest"]},
+            repo_root=work,
+            required_checks=["u"],
+            board_config=board_cfg,
+            board_adapter=board,
+            actor="agent-1",
+        )
+        self.assertEqual(blocked_dirty["status"], "BLOCKED")
+        self.assertEqual(tracker.get_pr(pr["number"])["state"], "OPEN")
+        self.assertEqual(tracker.get_issue(19)["state"], "OPEN")
+        self.assertEqual(board.items[19]["status"], "in_progress")
+
         # Workflow state handles CI failure -> fix_reverify -> re_review -> pr_ci_merge -> reconcile_close
         advance_stage(st, "pr_ci_merge", {"pr_number": pr["number"], "head_sha": head_sha, "ci_fix_required": True, "ci_status": "FAIL"})
-        advance_stage(st, "fix_reverify", {"addressed_findings": ["CI fix"], "candidate_digest": pkt_v2["candidate_digest"], "verification": {"status": "PASS", "candidate_digest": pkt_v2["candidate_digest"]}})
-        advance_stage(st, "re_review", {"review_result": rev_v2, "review_packet": pkt_v2})
+        saved_dirty = (work / "dirty_user_note.txt").read_text(encoding="utf-8")
+        (work / "dirty_user_note.txt").unlink()
+        (work / "impl.py").write_text("VAL = 3\n", encoding="utf-8")
+        stage_intended_paths(work, ["impl.py"])
+        _git(work, "commit", "-m", "fix(#19): CI fix")
+        head_sha_v3 = _git(work, "rev-parse", "HEAD")
+        tracker.advance_pr_head(pr["number"], head_sha_v3)
 
-        ci_pass = wait_for_required_ci(lambda _p, _a: {"head_sha": head_sha, "checks": [{"name": "u", "status": "PASS"}]}, pr["number"], head_sha)
+        pkt_v3 = generate_review_packet(work, [19], ["AC1"], kind="re-review", base_ref="main", checks={"status": "PASS", "results": []})
+        ver_v3 = {
+            "status": "PASS",
+            "candidate_digest": pkt_v3["candidate_digest"],
+            "head_sha": head_sha_v3,
+            "working_tree_dirty": False,
+            "candidate_tree_digest": pkt_v3["candidate_tree_digest"],
+        }
+        advance_stage(st, "fix_reverify", {"addressed_findings": ["CI fix"], "candidate_digest": pkt_v3["candidate_digest"], "verification": ver_v3})
+        rev_v3 = {
+            "version": 1,
+            "review_kind": "re-review",
+            "disposition": "approved",
+            "reviewer": {"id": "rev-2", "kind": "independent_agent", "context_id": "ctx-2", "read_only": True, "capabilities": ["review"]},
+            "binding": {"base_sha": pkt_v3["base_sha"], "candidate_digest": pkt_v3["candidate_digest"], "packet_digest": pkt_v3["packet_digest"], "checks_digest": pkt_v3["checks_digest"]},
+            "findings": [{"id": "F1", "fingerprint": "fp-1", "severity": "major", "path": "impl.py", "evidence": "VAL=3", "trigger": "check", "required_action": "set VAL=2", "status": "resolved"}],
+            "read_only_verified": True,
+            "thread_id": "cp-thread-19",
+        }
+        gate_v3 = evaluate_review_gate(
+            rev_v3,
+            pkt_v3,
+            author_id="author-1",
+            author_context="ctx-1",
+            designer_id="designer-1",
+            designer_context="ctx-1",
+            prior_results=[rev_v1, rev_v2],
+        )
+        self.assertTrue(gate_v3["passed"])
+        advance_stage(st, "re_review", {"review_result": rev_v3, "review_packet": pkt_v3})
+
+        ci_pass = wait_for_required_ci(lambda _p, _a: {"head_sha": head_sha_v3, "checks": [{"name": "u", "status": "PASS"}]}, pr["number"], head_sha_v3)
         self.assertEqual(
-            execute_authorized_merge(tracker, pr["number"], head_sha, {"passed": True, "head_sha": head_sha}, ci_pass, authorization="implement", issue_ids=[19])["status"],
+            execute_authorized_merge(
+                tracker,
+                pr["number"],
+                head_sha_v3,
+                gate_v3,
+                ci_pass,
+                authorization="implement",
+                issue_ids=[19],
+                verification=ver_v3,
+                repo_root=work,
+                required_checks=["u"],
+            )["status"],
             "BLOCKED",
         )
         merged = execute_authorized_merge(
-            tracker, pr["number"], head_sha, {"passed": True, "head_sha": head_sha}, ci_pass,
-            authorization="merge", issue_ids=[19], board_config=board_cfg, board_adapter=board, actor="agent-1",
+            tracker,
+            pr["number"],
+            head_sha_v3,
+            gate_v3,
+            ci_pass,
+            authorization="merge",
+            issue_ids=[19],
+            verification=ver_v3,
+            repo_root=work,
+            required_checks=["u"],
+            board_config=board_cfg,
+            board_adapter=board,
+            actor="agent-1",
         )
         self.assertEqual(merged["status"], "MERGED_AND_CLOSED")
+        self.assertEqual(merged["head_sha"], head_sha_v3)
         self.assertEqual(board.items[19]["status"], "done")
 
-        advance_stage(st, "pr_ci_merge", {"pr_number": pr["number"], "head_sha": head_sha, "ci_required": True, "ci_status": "PASS", "ci_head_sha": head_sha, "merged": True})
+        advance_stage(st, "pr_ci_merge", {
+            "pr_number": pr["number"],
+            "head_sha": head_sha_v3,
+            "pr_head_sha": head_sha_v3,
+            "ci_required": True,
+            "ci_status": "PASS",
+            "ci_head_sha": head_sha_v3,
+            "ci_result": ci_pass,
+            "required_checks": ["u"],
+            "merged": True,
+            "merged_head_sha": head_sha_v3,
+            "merge_result": merged,
+            "repo_root": str(work),
+        })
 
-        # Cleanup skips while dirty_user_note.txt exists, then succeeds once clean
-        self.assertEqual(safe_post_merge_cleanup(work, "main", branch, [branch], apply=True)["skipped"][0]["reason"], "dirty_checkout")
+        # Cleanup refuses unconfirmed merge, skips while dirty_user_note.txt exists, then succeeds once clean
+        (work / "dirty_user_note.txt").write_text(saved_dirty, encoding="utf-8")
+        self.assertEqual(
+            safe_post_merge_cleanup(work, "main", branch, [branch], apply=True, merge_result={"status": "BLOCKED"})["skipped"][0]["reason"],
+            "merge_not_confirmed",
+        )
+        self.assertEqual(safe_post_merge_cleanup(work, "main", branch, [branch], apply=True, merge_result=merged)["skipped"][0]["reason"], "dirty_checkout")
         self.assertTrue((work / "dirty_user_note.txt").exists())
         (work / "dirty_user_note.txt").unlink()
         _git(work, "push", "origin", f"{branch}:main")
-        cleaned = safe_post_merge_cleanup(work, "main", branch, [branch], apply=True)
+        cleaned = safe_post_merge_cleanup(work, "main", branch, [branch], apply=True, merge_result=merged)
         self.assertTrue(cleaned["base_synced"])
         self.assertEqual(cleaned["deleted_branches"], [branch])
 
