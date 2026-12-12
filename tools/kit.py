@@ -275,7 +275,7 @@ def verify_plan_and_render(root, plan_data, policy_digest=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover", "bundle"))
+    parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover", "bundle", "diagnose", "upgrade-plan", "upgrade"))
     parser.add_argument("target", type=Path, help="explicit local project directory")
     parser.add_argument("--check", action="append", default=[], help="candidate ID from assess (repeatable)")
     parser.add_argument("--skill", action="append", default=[], help="skill name to bundle (repeatable, for bundle)")
@@ -289,8 +289,10 @@ def main():
     parser.add_argument("--require-approval", action="store_true", help="require policy approval for READY")
     parser.add_argument("--mandatory-check", action="append", default=[], help="mandatory check ID for status")
     args = parser.parse_args()
-    if args.action in ("assess", "status", "recover") and (args.check or args.scaffold_only or args.plan_out or args.skill):
-        parser.error("--check, --scaffold-only, --plan-out, and --skill do not apply here")
+    if args.action in ("assess", "status", "recover", "diagnose", "upgrade-plan", "upgrade") and (args.check or args.scaffold_only or args.skill):
+        parser.error("--check, --scaffold-only, and --skill do not apply here")
+    if args.action in ("assess", "status", "recover", "diagnose", "upgrade") and args.plan_out:
+        parser.error("--plan-out applies only to plan or upgrade-plan")
     if args.action == "bundle" and (args.check or args.scaffold_only or args.plan_out or args.plan or args.policy):
         parser.error("bundle accepts --skill and --apply only")
     if args.action == "apply" and (args.check or args.scaffold_only or args.plan_out or args.apply or args.skill):
@@ -298,6 +300,50 @@ def main():
     root = args.target.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Expected a project directory")
+    if args.action in ("diagnose", "upgrade-plan", "upgrade"):
+        from tools.maintenance import apply_upgrade, diagnose_harness, plan_upgrade
+    if args.action == "diagnose":
+        pol = None
+        if args.policy:
+            merged = merge_policies(project_overlay=parse_policy(args.policy.read_bytes()))
+            if merged["status"] != "OK":
+                raise ValueError("; ".join(merged["errors"]))
+            pol = merged["effective_policy"]
+        print(json.dumps(diagnose_harness(root, policy=pol), indent=2))
+        return
+    if args.action == "upgrade-plan":
+        pol = None
+        pol_dig = None
+        if args.policy:
+            merged = merge_policies(project_overlay=parse_policy(args.policy.read_bytes()))
+            if merged["status"] != "OK":
+                raise ValueError("; ".join(merged["errors"]))
+            pol = merged["effective_policy"]
+            pol_dig = merged["effective_policy_digest"]
+        uplan = plan_upgrade(args.target, policy=pol, policy_digest=pol_dig)
+        if args.plan_out:
+            out_r = args.plan_out.resolve()
+            if out_r == root or out_r.is_relative_to(root):
+                raise ValueError("--plan-out must be outside the target project directory.")
+            out_r.parent.mkdir(parents=True, exist_ok=True)
+            out_r.write_text(json.dumps(uplan, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(uplan, indent=2))
+        return
+    if args.action == "upgrade":
+        if not args.plan:
+            raise ValueError("upgrade requires --plan PATH from upgrade-plan.")
+        pol_dig = None
+        if args.policy:
+            merged = merge_policies(project_overlay=parse_policy(args.policy.read_bytes()))
+            if merged["status"] != "OK":
+                raise ValueError("; ".join(merged["errors"]))
+            pol_dig = merged["effective_policy_digest"]
+        uplan = json.loads(args.plan.read_text(encoding="utf-8"))
+        res = apply_upgrade(args.target, uplan, policy_digest=pol_dig, apply=args.apply)
+        print(json.dumps(res, indent=2))
+        if res["status"] == "CONFLICT":
+            sys.exit(1)
+        return
     if args.action == "bundle":
         res = apply_skill_bundle(args.target, skills=args.skill or None, apply=args.apply)
         print(json.dumps(res, indent=2))

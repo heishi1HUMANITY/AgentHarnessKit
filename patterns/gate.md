@@ -39,3 +39,7 @@ If the process is interrupted, never use a previous receipt. A command may silen
 - Missing `verify.py` or malformed `checks.json` sets `incomplete_install: true` and downgrades below `APPLIED`.
 - Stale plans, changed mandatory checks, absent/non-`PASS` receipts, or missing policy approvals (when required) downgrade readiness with explicit `invalidation_reasons`.
 - `explore_lifecycle_invariants` checks this finite synthetic state space; it complements, and does not replace, real project verification.
+
+## Diagnostics and non-destructive upgrades
+
+Run `python tools/kit.py diagnose <target>` (read-only) to inspect installed `.agent-harness` assets, detect outdated templates vs manually edited files, and surface missing policy checks. Use `upgrade-plan --plan-out <plan.json>` and `upgrade --plan <plan.json> --apply` ([maintenance.py](../tools/maintenance.py)) to upgrade safely while retaining custom project checks; plain `apply` continues to refuse existing `.agent-harness` directories.

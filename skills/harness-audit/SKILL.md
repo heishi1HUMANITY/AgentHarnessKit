@@ -10,3 +10,5 @@ Start with a [read-only inventory](../project-assessment/SKILL.md). Follow one r
 For each critical claim ask what happens when no tests are discovered, old outputs exist, a prerequisite is absent, one required check fails, or report generation fails. Compare the expected inventory against the latest receipt. Check whether a change can alter a rule and its acceptance criteria together. Identify which decisions require a human owner.
 
 When permitted, exercise negative cases only in isolated synthetic fixtures. Never disable the live gate. Return a prioritized table of claim, observed evidence, gap, effect, suggested check and owner. Mark unsupported inferences. Flag checklist duplication for removal only after confirming equivalent enforcement. Do not edit files or publish findings as part of the audit.
+
+For an installed `.agent-harness`, run read-only `python tools/kit.py diagnose "<TARGET>"` (and `upgrade-plan` / `upgrade --plan <plan.json> --apply` via [maintenance.py](../../tools/maintenance.py)) to detect template drift, invalid configs, missing policy checks, or manual edit conflicts without overwriting project-specific commands.
