@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit Kanban board configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "mode"],
+  "properties": {
+    "version": {"const": 1},
+    "mode": {
+      "type": "string",
+      "enum": ["disabled", "issue_pr_fallback", "github_projects"]
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner", "number", "status_field", "status_mapping"],
+      "properties": {
+        "owner": {"type": "string", "minLength": 1},
+        "number": {"type": "integer", "minimum": 1},
+        "project_id": {"type": ["string", "null"]},
+        "status_field": {"type": "string", "minLength": 1},
+        "status_mapping": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["todo", "in_progress", "done"],
+          "properties": {
+            "todo": {"type": "string", "minLength": 1},
+            "in_progress": {"type": "string", "minLength": 1},
+            "done": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    }
+  }
+}

@@ -12,13 +12,30 @@ if str(KIT) not in sys.path:
 
 from tools.backlog import (  # noqa: E402
     analyze_backlog,
+    detect_github_repo,
     fetch_github_backlog,
     load_backlog_fixture,
     select_named,
     select_next,
     select_wave,
 )
+from tools.board import (  # noqa: E402
+    CANONICAL_STATES,
+    InMemoryBoardAdapter,
+    load_board_config,
+    reconcile_aborted_work,
+    sync_board_status,
+)
 from tools.review_packet import generate_review_packet, verify_packet_freshness  # noqa: E402
+from tools.triage import (  # noqa: E402
+    GitHubTrackerAdapter,
+    InMemoryTrackerAdapter,
+    apply_triage_plan,
+    fetch_github_triage_context,
+    plan_triage_operations,
+    validate_proposal,
+    validate_wave_candidate,
+)
 from tools.workflow import (  # noqa: E402
     AUTHORIZATIONS,
     MODES,
@@ -223,6 +240,89 @@ def cmd_run(args):
     raise ValueError(f"Unknown run action: {args.run_action}")
 
 
+def _load_triage_context(args):
+    if getattr(args, "context", None):
+        return json.loads(Path(args.context).read_text(encoding="utf-8"))
+    return fetch_github_triage_context(repo=args.repo)
+
+
+def cmd_triage(args):
+    if args.triage_action == "wave-check":
+        snap = load_backlog_fixture(args.fixture)
+        analysis = analyze_backlog(snap)
+        res = validate_wave_candidate(args.issue, analysis)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["valid"] else 1
+
+    proposal = json.loads(Path(args.proposal).read_text(encoding="utf-8"))
+    ctx = _load_triage_context(args)
+
+    if args.triage_action == "validate":
+        res = validate_proposal(proposal, ctx)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["valid"] else 1
+    if args.triage_action == "preview":
+        res = plan_triage_operations(proposal, ctx)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["valid"] else 1
+    if args.triage_action == "apply":
+        if args.context:
+            adapter = InMemoryTrackerAdapter(
+                issues=ctx.get("issues", []),
+                milestones=ctx.get("milestones", []),
+            )
+        else:
+            repo = args.repo or detect_github_repo()
+            adapter = GitHubTrackerAdapter(repo)
+        res = apply_triage_plan(proposal, ctx, adapter, authorized=args.apply)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        if res["status"] == "PREVIEW_ONLY":
+            return 2
+        return 0 if res["status"] in ("APPLIED", "SKIPPED_ALREADY_FIXED") else 1
+    raise ValueError(f"Unknown triage action: {args.triage_action}")
+
+
+def cmd_board(args):
+    cfg = load_board_config(args.config)
+    adapter = None
+    if args.board_fixture:
+        raw_board = json.loads(Path(args.board_fixture).read_text(encoding="utf-8"))
+        adapter = InMemoryBoardAdapter(
+            items=raw_board.get("items", {}),
+            permission_denied=bool(raw_board.get("permission_denied", False)),
+            fail_on_update=bool(raw_board.get("fail_on_update", False)),
+        )
+    if args.board_action == "sync":
+        repo = args.repo or (detect_github_repo() if cfg["mode"] == "github_projects" and args.apply and adapter is None else None)
+        res = sync_board_status(
+            cfg,
+            issue_id=args.issue,
+            target_state=args.target,
+            actor=args.actor,
+            adapter=adapter,
+            merge_confirmed=args.merge_confirmed,
+            issue_closed=args.issue_closed,
+            apply=args.apply,
+            repo=repo,
+        )
+    elif args.board_action == "reconcile-abort":
+        repo = args.repo or (detect_github_repo() if cfg["mode"] == "github_projects" and args.apply and adapter is None else None)
+        res = reconcile_aborted_work(
+            cfg,
+            issue_id=args.issue,
+            actor=args.actor,
+            adapter=adapter,
+            apply=args.apply,
+            repo=repo,
+        )
+    else:
+        raise ValueError(f"Unknown board action: {args.board_action}")
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if res.get("incomplete"):
+        return 1
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -283,6 +383,36 @@ def build_parser():
     p_val = run_sub.add_parser("validate")
     p_val.add_argument("--state", type=Path, required=True)
 
+    p_tri = sub.add_parser("triage", help="Issue triage, deduplication, dependency wiring, and wave checks")
+    tri_sub = p_tri.add_subparsers(dest="triage_action", required=True)
+    for t_name in ("validate", "preview", "apply"):
+        pt = tri_sub.add_parser(t_name)
+        pt.add_argument("--proposal", type=Path, required=True)
+        tsrc = pt.add_mutually_exclusive_group(required=True)
+        tsrc.add_argument("--context", type=Path, help="Triage context JSON fixture")
+        tsrc.add_argument("--github", action="store_true", help="Read context from GitHub")
+        pt.add_argument("--repo", help="GitHub OWNER/REPO")
+        if t_name == "apply":
+            pt.add_argument("--apply", action="store_true", help="Authorize tracker mutation")
+    pt_wave = tri_sub.add_parser("wave-check")
+    pt_wave.add_argument("--fixture", type=Path, required=True)
+    pt_wave.add_argument("--issue", type=int, action="append", required=True)
+
+    p_brd = sub.add_parser("board", help="Configurable Kanban board synchronization")
+    brd_sub = p_brd.add_subparsers(dest="board_action", required=True)
+    for b_name in ("sync", "reconcile-abort"):
+        pb = brd_sub.add_parser(b_name)
+        pb.add_argument("--config", type=Path, required=True)
+        pb.add_argument("--issue", type=int, required=True)
+        pb.add_argument("--actor", required=True)
+        pb.add_argument("--board-fixture", type=Path, help="Isolated board JSON fixture")
+        pb.add_argument("--repo", help="GitHub OWNER/REPO")
+        pb.add_argument("--apply", action="store_true", help="Authorize board mutation")
+        if b_name == "sync":
+            pb.add_argument("--target", choices=CANONICAL_STATES, required=True)
+            pb.add_argument("--merge-confirmed", action="store_true")
+            pb.add_argument("--issue-closed", action="store_true")
+
     return parser
 
 
@@ -299,6 +429,10 @@ def main(argv=None):
         return cmd_packet_check(args)
     if args.command == "run":
         return cmd_run(args)
+    if args.command == "triage":
+        return cmd_triage(args)
+    if args.command == "board":
+        return cmd_board(args)
     parser.error(f"Unknown command: {args.command}")
     return 1
 

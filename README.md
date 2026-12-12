@@ -18,16 +18,18 @@
 
 > <対象> に先ほど選んだ検査だけを導入してください。既存の検証コマンドがあれば活用し、変更前後の結果を示してください。CI 設定の変更と外部への投稿は対象外です。
 
-導入済みの仕組みを点検する場合は `harness-audit`、同じミスの再発を防ぐ場合は `harness-improvement` を指定します。全10スキルは [AI 向け入口](AGENTS.md) から辿れます。
+導入済みの仕組みを点検する場合は `harness-audit`、同じミスの再発を防ぐ場合は `harness-improvement` を指定します。全11スキルは [AI 向け入口](AGENTS.md) から辿れます。
 
 ## Issue 駆動で進める (`ticket-flow`)
 
-キット自身のバックログや GitHub Issue を依存関係付きで選び、9 段階の契約に沿って進める場合は [Issue 駆動デリバリ](skills/issue-driven-development/SKILL.md) と `tools/ticket_flow.py` を使います。
+キット自身のバックログや GitHub Issue を依存関係付きで選び、9 段階の契約に沿って進める場合は [Issue 駆動デリバリ](skills/issue-driven-development/SKILL.md)、発見事項の起票・依存関係検証・Kanban 同期には [Issue トリアージ](skills/issue-triage/SKILL.md) と `tools/ticket_flow.py` を使います。
 
 ```sh
 python tools/ticket_flow.py next --github
-python tools/ticket_flow.py next --github --issue 13
+python tools/ticket_flow.py next --github --issue 16
 python tools/ticket_flow.py graph --github
+python tools/ticket_flow.py triage preview --proposal proposal.json --github
+python tools/ticket_flow.py board sync --config board.json --issue 16 --target in_progress --actor agent-1
 ```
 
 - **次に着手できる Issue を選ぶ**: `next` は設定されたフェーズ順・優先度・残余パス長・下流件数で 1 件を選びます（トラッキング親・作業中・オープン PR あり・未完了ブロッカーありは除外）。

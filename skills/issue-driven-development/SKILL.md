@@ -19,7 +19,7 @@ Distinguish the requested **mode** from the granted **authorization**:
 | "Plan only" / "Register issues only" | `plan_only` / `next` | `plan_only` (stops after Stage 3) / `register_only` (stops after Stage 1) |
 
 - **Never** treat a request to inspect, plan, or register issues as permission to edit code, claim work, open a PR, or merge.
-- **One issue, one branch, one PR** is the default. Only use `--wave` when explicitly asked for a wave of **2–4 ready, related, non-checkpoint P2** issues.
+- **One issue, one branch, one PR** is the default. Only use `--wave` when explicitly asked for a wave of **2–4 ready, related, non-checkpoint P2** issues (validated via `triage wave-check` in [issue-triage](../issue-triage/SKILL.md)).
 - **Checkpoints**: An open non-tracking checkpoint in an earlier configured phase blocks all work in later phases.
 - **Explicit phase order**: Rank phases by configured order (`Phase 0, Phase 1, Phase 2, Phase 3` by default, or `--phase-order`), then priority (`P0 > P1 > P2`), longest remaining path, distinct downstream count, and issue ID. Never sort by remote milestone number.
 
