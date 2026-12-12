@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit nine-stage ticket-flow state",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "run_id",
+    "mode",
+    "authorization",
+    "delivery_mode",
+    "issues",
+    "current_stage",
+    "status",
+    "stop_reason",
+    "next_action",
+    "claim",
+    "stages",
+    "history"
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "mode": {"type": "string", "enum": ["next", "named", "resume", "plan_only"]},
+    "authorization": {
+      "type": "string",
+      "enum": ["register_only", "plan_only", "implement", "merge"]
+    },
+    "delivery_mode": {"type": "string", "enum": ["single", "wave"]},
+    "issues": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "integer", "minimum": 1}
+    },
+    "current_stage": {
+      "type": "string",
+      "enum": [
+        "init",
+        "select",
+        "preflight",
+        "design_review",
+        "implement",
+        "impl_review",
+        "fix_reverify",
+        "re_review",
+        "pr_ci_merge",
+        "reconcile_close",
+        "completed"
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["in_progress", "stopped", "blocked", "completed"]
+    },
+    "stop_reason": {"type": ["string", "null"]},
+    "next_action": {"type": "string", "minLength": 1},
+    "claim": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["owner", "branch", "issues"],
+      "properties": {
+        "owner": {"type": "string", "minLength": 1},
+        "branch": {"type": "string", "minLength": 1},
+        "issues": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
+    "stages": {
+      "type": "object",
+      "additionalProperties": {"type": "object"}
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "outcome"],
+        "properties": {
+          "stage": {"type": "string"},
+          "outcome": {"type": "string"},
+          "detail": {"type": "object"}
+        }
+      }
+    }
+  }
+}
