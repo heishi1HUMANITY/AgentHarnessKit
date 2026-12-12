@@ -1,9 +1,13 @@
 """Machine-checkable nine-stage ticket-flow transition contract and resume logic."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import uuid
+
+from tools.review_gate import BLOCKING_SEVERITIES, evaluate_review_gate
+from tools.review_packet import FORBIDDEN_VERDICT_KEYS
 
 STAGES = (
     "select",
@@ -19,6 +23,12 @@ STAGES = (
 MODES = ("next", "named", "resume", "plan_only")
 AUTHORIZATIONS = ("register_only", "plan_only", "implement", "merge")
 PROTECTED_BRANCHES = frozenset({"main", "master"})
+IDENTITY_KEYS = ("designer_id", "designer_context", "author_id", "author_context")
+STAGE_REVIEW_KINDS = {
+    "design_review": "design",
+    "impl_review": "implementation",
+    "re_review": "re-review",
+}
 
 
 def _canonical_sha256(obj):
@@ -26,7 +36,107 @@ def _canonical_sha256(obj):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def init_run(issues, mode="next", authorization="implement", delivery_mode="single", run_id=None):
+def _is_nonempty_str(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _norm_opt_identity(value, field_name):
+    if value is None:
+        return None
+    if not _is_nonempty_str(value):
+        raise ValueError(f"{field_name} must be a non-empty string when provided.")
+    return value.strip()
+
+
+def _extract_identities(state):
+    raw = state.get("identities")
+    if raw is None:
+        return {k: None for k in IDENTITY_KEYS}
+    if not isinstance(raw, dict):
+        raise ValueError("state.identities must be an object.")
+    unknown = sorted(set(raw.keys()) - set(IDENTITY_KEYS))
+    if unknown:
+        raise ValueError("Unknown state.identities field(s): " + ", ".join(unknown))
+    return {k: _norm_opt_identity(raw.get(k), f"identities.{k}") for k in IDENTITY_KEYS}
+
+
+def _merge_identities(state, ev, allowed_keys):
+    """Merge identity fields into a fresh copy without mutating state in place."""
+    merged = _extract_identities(state)
+    for key in allowed_keys:
+        if key in ev and ev[key] is not None:
+            val = _norm_opt_identity(ev[key], key)
+            if merged[key] is not None and merged[key] != val:
+                raise ValueError(f"Cannot override recorded {key} ({merged[key]!r}) with {val!r}.")
+            merged[key] = val
+    return merged
+
+
+def _persistable_packet_evidence(packet):
+    """Extract auditable review-packet metadata and bindings for reload re-evaluation."""
+    keep = (
+        "version",
+        "kind",
+        "issue_ids",
+        "base_ref",
+        "base_sha",
+        "head_sha",
+        "plan_sha256",
+        "candidate_digest",
+        "packet_digest",
+        "checks_digest",
+        "implementer_verdict_excluded",
+    )
+    out = {k: copy.deepcopy(packet[k]) for k in keep if k in packet}
+    for k in FORBIDDEN_VERDICT_KEYS:
+        if k in packet:
+            out[k] = copy.deepcopy(packet[k])
+    return out
+
+
+def _dedupe_dicts(items):
+    out = []
+    for item in items:
+        if not any(existing == item for existing in out):
+            out.append(copy.deepcopy(item))
+    return out
+
+
+def _open_blocking_count(result):
+    findings = result.get("findings")
+    if not isinstance(findings, list):
+        return 0
+    return sum(
+        1
+        for f in findings
+        if isinstance(f, dict) and f.get("status") == "open" and f.get("severity") in BLOCKING_SEVERITIES
+    )
+
+
+def _format_gate_error(stage_name, gate):
+    parts = [f"Stage '{stage_name}' review gate rejected ({gate.get('status')}: {gate.get('reason')})"]
+    if gate.get("errors"):
+        parts.append("; ".join(str(e) for e in gate["errors"]))
+    if gate.get("reasons"):
+        parts.append("; ".join(str(r) for r in gate["reasons"]))
+    if gate.get("stalled_fingerprints"):
+        parts.append("stalled=" + ", ".join(gate["stalled_fingerprints"]))
+    if gate.get("expected") is not None or gate.get("actual") is not None:
+        parts.append(f"expected={gate.get('expected')!r}, actual={gate.get('actual')!r}")
+    return ": ".join(parts)
+
+
+def init_run(
+    issues,
+    mode="next",
+    authorization="implement",
+    delivery_mode="single",
+    run_id=None,
+    designer_id=None,
+    designer_context=None,
+    author_id=None,
+    author_context=None,
+):
     """Create a new nine-stage ticket-flow run state at 'init'."""
     if mode not in MODES:
         raise ValueError(f"Unsupported mode: {mode}")
@@ -41,6 +151,13 @@ def init_run(issues, mode="next", authorization="implement", delivery_mode="sing
     if delivery_mode == "wave" and not (2 <= len(issues) <= 4):
         raise ValueError("wave delivery_mode requires 2-4 issues")
 
+    identities = {
+        "designer_id": _norm_opt_identity(designer_id, "designer_id"),
+        "designer_context": _norm_opt_identity(designer_context, "designer_context"),
+        "author_id": _norm_opt_identity(author_id, "author_id"),
+        "author_context": _norm_opt_identity(author_context, "author_context"),
+    }
+
     return {
         "version": 1,
         "run_id": run_id or str(uuid.uuid4()),
@@ -48,6 +165,7 @@ def init_run(issues, mode="next", authorization="implement", delivery_mode="sing
         "authorization": authorization,
         "delivery_mode": delivery_mode,
         "issues": list(issues),
+        "identities": identities,
         "current_stage": "init",
         "status": "in_progress",
         "stop_reason": None,
@@ -60,17 +178,24 @@ def init_run(issues, mode="next", authorization="implement", delivery_mode="sing
 
 def _active_candidate_digest(state):
     fix = state["stages"].get("fix_reverify")
-    if fix and fix.get("status") not in (None, "not_needed"):
+    if isinstance(fix, dict) and fix.get("status") not in (None, "not_needed"):
         return fix.get("candidate_digest")
     impl = state["stages"].get("implement")
-    return impl.get("candidate_digest") if impl else None
+    return impl.get("candidate_digest") if isinstance(impl, dict) else None
+
+
+def _active_impl_stage_name(state):
+    fix = state["stages"].get("fix_reverify")
+    if isinstance(fix, dict) and fix.get("status") not in (None, "not_needed"):
+        return "re_review"
+    re_rev = state["stages"].get("re_review")
+    if isinstance(re_rev, dict) and re_rev.get("status") not in (None, "not_needed"):
+        return "re_review"
+    return "impl_review"
 
 
 def _active_impl_approval(state):
-    re_rev = state["stages"].get("re_review")
-    if re_rev and re_rev.get("status") not in (None, "not_needed"):
-        return re_rev
-    return state["stages"].get("impl_review")
+    return state["stages"].get(_active_impl_stage_name(state))
 
 
 def _record_stop(state, stage, reason, next_action, detail=None):
@@ -80,6 +205,237 @@ def _record_stop(state, stage, reason, next_action, detail=None):
     state["next_action"] = next_action
     state["history"].append({"stage": stage, "outcome": reason, "detail": detail or {}})
     return state
+
+
+def _extract_review_evidence(stage_name, ev):
+    expected_kind = STAGE_REVIEW_KINDS[stage_name]
+    has_rr = "review_result" in ev and ev["review_result"] is not None
+    has_r = "result" in ev and ev["result"] is not None
+    if has_rr and has_r and ev["review_result"] != ev["result"]:
+        raise ValueError(f"Conflicting review_result and result in Stage '{stage_name}' evidence.")
+    result = ev["review_result"] if has_rr else (ev["result"] if has_r else None)
+
+    has_rp = "review_packet" in ev and ev["review_packet"] is not None
+    has_p = "packet" in ev and ev["packet"] is not None
+    if has_rp and has_p and ev["review_packet"] != ev["packet"]:
+        raise ValueError(f"Conflicting review_packet and packet in Stage '{stage_name}' evidence.")
+    packet = ev["review_packet"] if has_rp else (ev["packet"] if has_p else None)
+
+    if ev.get("reviewer_status") == "unavailable":
+        if result is None:
+            result = {"version": 1, "review_kind": expected_kind, "reviewer_status": "unavailable"}
+        elif isinstance(result, dict) and result.get("reviewer_status") != "unavailable":
+            raise ValueError(
+                f"Conflicting reviewer_status='unavailable' and review_result in Stage '{stage_name}'."
+            )
+
+    if isinstance(result, dict) and result.get("reviewer_status") == "unavailable":
+        return result, packet, True
+
+    if not isinstance(result, dict) or not isinstance(packet, dict):
+        raise ValueError(
+            f"Stage '{stage_name}' requires review_result and review_packet evaluated by the shared review gate; "
+            "summary flags alone cannot confer approval."
+        )
+    return result, packet, False
+
+
+def _collect_stage7_prior_results(state, ev=None):
+    priors = []
+    impl_rev = state["stages"].get("impl_review")
+    if isinstance(impl_rev, dict) and isinstance(impl_rev.get("review_result"), dict):
+        priors.append(impl_rev["review_result"])
+    re_rev = state["stages"].get("re_review")
+    if isinstance(re_rev, dict):
+        stored = re_rev.get("prior_results")
+        if stored is not None:
+            if not isinstance(stored, list) or not all(isinstance(x, dict) for x in stored):
+                raise ValueError("stages.re_review.prior_results must be a list of review result objects.")
+            priors.extend(stored)
+    if ev and "prior_results" in ev and ev["prior_results"] is not None:
+        ev_priors = ev["prior_results"]
+        if not isinstance(ev_priors, list) or not all(isinstance(x, dict) for x in ev_priors):
+            raise ValueError("prior_results must be a list of review result objects.")
+        priors.extend(ev_priors)
+    return _dedupe_dicts(priors)
+
+
+def _stage5_thread_id(state):
+    impl_rev = state["stages"].get("impl_review")
+    if not isinstance(impl_rev, dict):
+        return None
+    impl_res = impl_rev.get("review_result")
+    if not isinstance(impl_res, dict):
+        return None
+    raw = impl_res.get("thread_id")
+    if raw is None:
+        return None
+    return _norm_opt_identity(raw, "impl_review.review_result.thread_id")
+
+
+def _resolve_stage7_expected_thread_id(state, ev):
+    stage5_tid = _stage5_thread_id(state)
+    ev_expected = _norm_opt_identity(ev.get("expected_thread_id"), "expected_thread_id") if "expected_thread_id" in ev else None
+    ev_tid = _norm_opt_identity(ev.get("thread_id"), "thread_id") if "thread_id" in ev else None
+    if ev_expected is not None and ev_tid is not None and ev_expected != ev_tid:
+        raise ValueError("Conflicting expected_thread_id and thread_id in Stage 7 (re_review) evidence.")
+    explicit_tid = ev_expected if ev_expected is not None else ev_tid
+    if stage5_tid is not None and explicit_tid is not None and stage5_tid != explicit_tid:
+        raise ValueError(
+            f"Stage 7 (re_review) expected_thread_id ({explicit_tid!r}) conflicts with Stage 5 thread_id ({stage5_tid!r})."
+        )
+    return stage5_tid if stage5_tid is not None else explicit_tid
+
+
+def _validate_review_stage_record(state, stage_name, identities):
+    """Validate a persisted review stage record by re-running the shared review evaluator."""
+    errors = []
+    stages = state.get("stages", {})
+    rec = stages.get(stage_name)
+    if not isinstance(rec, dict):
+        return [f"{stage_name} must be an object"], None, False
+
+    status = rec.get("status")
+    verdict = rec.get("verdict")
+    expected_kind = STAGE_REVIEW_KINDS[stage_name]
+
+    # Per-stage non-evaluated statuses
+    if stage_name == "design_review":
+        if status == "unavailable":
+            if verdict is not None:
+                errors.append("design_review with status 'unavailable' cannot carry a verdict")
+            if "implement" in stages:
+                errors.append("implement stage present while design_review is unavailable")
+            return errors, None, False
+        if status == "stale":
+            if verdict is not None:
+                errors.append("design_review with status 'stale' cannot carry a verdict")
+            if "implement" in stages:
+                errors.append("implement stage present while design_review is stale")
+            return errors, None, False
+        if status == "not_needed":
+            return ["design_review cannot have status 'not_needed'"], None, False
+        valid_pairs = (("passed", "approved"), ("changes_requested", "changes_requested"))
+    elif stage_name == "impl_review":
+        if status == "unavailable":
+            if verdict is not None:
+                errors.append("impl_review with status 'unavailable' cannot carry a verdict")
+            for later in ("fix_reverify", "re_review", "pr_ci_merge"):
+                if later in stages:
+                    errors.append(f"{later} present while impl_review is unavailable")
+            return errors, None, False
+        if status in ("not_needed", "stale"):
+            return [f"impl_review cannot have status {status!r}"], None, False
+        valid_pairs = (("approved", "approved"), ("changes_requested", "changes_requested"))
+    else:  # re_review
+        if status == "not_needed":
+            if verdict is not None:
+                errors.append("re_review with status 'not_needed' cannot carry a verdict")
+            fix = stages.get("fix_reverify")
+            if not (isinstance(fix, dict) and fix.get("status") == "not_needed"):
+                errors.append("re_review can only be 'not_needed' when fix_reverify is 'not_needed'")
+            ir = stages.get("impl_review")
+            if not (isinstance(ir, dict) and ir.get("status") == "approved" and ir.get("verdict") == "approved"):
+                errors.append("re_review can only be 'not_needed' when impl_review is approved")
+            return errors, None, False
+        if status in ("stale", "unavailable"):
+            if verdict is not None:
+                errors.append(f"re_review with status {status!r} cannot carry a verdict")
+            fix = stages.get("fix_reverify", {})
+            if not isinstance(fix, dict) or fix.get("status") in (None, "not_needed"):
+                errors.append(f"re_review with status {status!r} requires an executed fix_reverify stage")
+            pr = stages.get("pr_ci_merge", {})
+            if isinstance(pr, dict) and (pr.get("merged") or pr.get("status") in ("ready_to_merge", "merged")):
+                errors.append(f"pr_ci_merge cannot be ready/merged while re_review is {status!r}")
+            return errors, None, False
+        valid_pairs = (("approved", "approved"), ("changes_requested", "changes_requested"))
+
+    if (status, verdict) not in valid_pairs:
+        return [f"{stage_name} has invalid (status, verdict) pair: ({status!r}, {verdict!r})"], None, False
+
+    result = rec.get("review_result")
+    packet = rec.get("review_packet")
+    if not isinstance(result, dict) or not isinstance(packet, dict):
+        return [f"{stage_name} missing required review_result or review_packet evidence"], None, False
+
+    preflight = stages.get("preflight")
+    if not isinstance(preflight, dict) or not _is_nonempty_str(preflight.get("base_sha")):
+        return [f"{stage_name} requires valid preflight.base_sha"], None, False
+
+    expected_base_sha = preflight["base_sha"]
+    expected_plan_digest = None
+    expected_candidate_digest = None
+    priors = None
+    expected_thread_id = None
+
+    if stage_name == "design_review":
+        expected_plan_digest = preflight.get("plan_digest")
+        if not _is_nonempty_str(expected_plan_digest):
+            return ["design_review requires valid preflight.plan_digest"], None, False
+        if rec.get("plan_digest") != expected_plan_digest:
+            errors.append("design_review plan_digest does not match preflight.plan_digest")
+    elif stage_name == "impl_review":
+        impl = stages.get("implement")
+        if not isinstance(impl, dict) or not _is_nonempty_str(impl.get("candidate_digest")):
+            return ["impl_review requires valid implement.candidate_digest"], None, False
+        expected_candidate_digest = impl["candidate_digest"]
+        if rec.get("candidate_digest") != expected_candidate_digest:
+            errors.append("impl_review candidate_digest does not match implement.candidate_digest")
+        if rec.get("packet_digest") != packet.get("packet_digest"):
+            errors.append("impl_review packet_digest does not match review_packet.packet_digest")
+    else:  # re_review
+        fix = stages.get("fix_reverify")
+        if not isinstance(fix, dict) or not _is_nonempty_str(fix.get("candidate_digest")):
+            return ["re_review requires valid fix_reverify.candidate_digest"], None, False
+        expected_candidate_digest = fix["candidate_digest"]
+        if rec.get("candidate_digest") != expected_candidate_digest:
+            errors.append("re_review candidate_digest does not match fix_reverify.candidate_digest")
+        if rec.get("packet_digest") != packet.get("packet_digest"):
+            errors.append("re_review packet_digest does not match review_packet.packet_digest")
+        try:
+            priors = _collect_stage7_prior_results(state)
+            stage5_tid = _stage5_thread_id(state)
+        except ValueError as exc:
+            return [str(exc)], None, False
+        stored_expected_tid = rec.get("expected_thread_id")
+        if stored_expected_tid is not None:
+            if not _is_nonempty_str(stored_expected_tid):
+                errors.append("re_review expected_thread_id must be a non-empty string or null")
+            elif stage5_tid is not None and stored_expected_tid.strip() != stage5_tid:
+                errors.append("re_review expected_thread_id conflicts with Stage 5 thread_id")
+        expected_thread_id = stage5_tid if stage5_tid is not None else (
+            stored_expected_tid.strip() if _is_nonempty_str(stored_expected_tid) else None
+        )
+
+    gate = evaluate_review_gate(
+        result,
+        packet,
+        author_id=identities["author_id"],
+        author_context=identities["author_context"],
+        designer_id=identities["designer_id"],
+        designer_context=identities["designer_context"],
+        prior_results=priors,
+        expected_thread_id=expected_thread_id,
+        expected_review_kind=expected_kind,
+        expected_base_sha=expected_base_sha,
+        expected_plan_digest=expected_plan_digest,
+        expected_candidate_digest=expected_candidate_digest,
+    )
+
+    if verdict == "approved":
+        if not (gate["passed"] is True and gate["status"] == "APPROVED"):
+            errors.append(
+                f"{stage_name} approval rejected by review gate: {gate['status']} ({gate.get('reason')})"
+            )
+        if stage_name in ("impl_review", "re_review") and rec.get("blocking_findings", 0) != 0:
+            errors.append(f"{stage_name} cannot be approved with non-zero blocking_findings")
+    else:
+        if gate["status"] != "CHANGES_REQUESTED":
+            errors.append(
+                f"{stage_name} changes_requested rejected by review gate: {gate['status']} ({gate.get('reason')})"
+            )
+
+    return errors, gate, (len(errors) == 0 and verdict == "approved")
 
 
 def advance_stage(state, target_stage, evidence=None):
@@ -129,25 +485,33 @@ def advance_stage(state, target_stage, evidence=None):
             raise ValueError(f"Cannot enter 'preflight' from '{cur}'.")
         if cur == "design_review" and state["stages"].get("design_review", {}).get("verdict") != "changes_requested":
             raise ValueError("Can only return to 'preflight' from 'design_review' when changes_requested.")
+        merged_identities = _merge_identities(state, ev, ("designer_id", "designer_context"))
         base_sha = ev.get("base_sha")
         criteria = ev.get("acceptance_criteria")
         baseline = ev.get("baseline_checks")
         plan = ev.get("verification_plan")
-        if not isinstance(base_sha, str) or not base_sha.strip():
+        if not _is_nonempty_str(base_sha):
             raise ValueError("Stage 2 (preflight) requires non-empty base_sha.")
         if not isinstance(criteria, list) or not criteria:
             raise ValueError("Stage 2 (preflight) requires non-empty acceptance_criteria.")
         if not isinstance(baseline, dict) or not baseline:
             raise ValueError("Stage 2 (preflight) requires actual baseline_checks.")
-        if not isinstance(plan, str) or not plan.strip():
+        if not _is_nonempty_str(plan):
             raise ValueError("Stage 2 (preflight) requires non-empty verification_plan.")
-        plan_digest = ev.get("plan_digest") or _canonical_sha256({
-            "issues": state["issues"],
-            "base_sha": base_sha,
-            "acceptance_criteria": criteria,
-            "verification_plan": plan,
-        })
-        state["stages"]["preflight"] = {
+        if "plan_digest" in ev and ev["plan_digest"] is not None:
+            if not _is_nonempty_str(ev["plan_digest"]):
+                raise ValueError("Stage 2 (preflight) plan_digest must be a non-empty string when provided.")
+            plan_digest = ev["plan_digest"]
+        else:
+            plan_digest = _canonical_sha256({
+                "issues": state["issues"],
+                "base_sha": base_sha,
+                "acceptance_criteria": criteria,
+                "verification_plan": plan,
+            })
+
+        state["identities"] = merged_identities
+        stage_rec = {
             "status": "passed",
             "base_sha": base_sha,
             "acceptance_criteria": list(criteria),
@@ -155,6 +519,13 @@ def advance_stage(state, target_stage, evidence=None):
             "verification_plan": plan,
             "plan_digest": plan_digest,
         }
+        if merged_identities["designer_id"] is not None:
+            stage_rec["designer_id"] = merged_identities["designer_id"]
+        if merged_identities["designer_context"] is not None:
+            stage_rec["designer_context"] = merged_identities["designer_context"]
+        state["stages"]["preflight"] = stage_rec
+        if "design_review" in state["stages"]:
+            state["stages"]["design_review"] = {"status": "stale"}
         state["current_stage"] = "preflight"
         state["status"] = "in_progress"
         state["stop_reason"] = None
@@ -170,7 +541,30 @@ def advance_stage(state, target_stage, evidence=None):
         )
         if cur != "preflight" and not can_retry_unavailable:
             raise ValueError(f"Cannot enter 'design_review' from '{cur}'.")
-        if ev.get("reviewer_status") == "unavailable":
+        merged_identities = _merge_identities(state, ev, IDENTITY_KEYS)
+        result, packet, is_unavail = _extract_review_evidence("design_review", ev)
+        preflight = state["stages"]["preflight"]
+        expected_base_sha = preflight["base_sha"]
+        expected_plan_digest = preflight["plan_digest"]
+
+        gate = evaluate_review_gate(
+            result,
+            packet,
+            author_id=merged_identities["author_id"],
+            author_context=merged_identities["author_context"],
+            designer_id=merged_identities["designer_id"],
+            designer_context=merged_identities["designer_context"],
+            expected_review_kind="design",
+            expected_base_sha=expected_base_sha if not is_unavail else None,
+            expected_plan_digest=expected_plan_digest if not is_unavail else None,
+            repo_root=ev.get("repo_root") if not is_unavail else None,
+            base_ref=ev.get("base_ref") if not is_unavail else None,
+            plan_text=ev.get("plan_text") if not is_unavail else None,
+            checks=ev.get("checks") if not is_unavail else None,
+            packet_freshness=ev.get("packet_freshness") if not is_unavail else None,
+        )
+        if gate["status"] == "STOPPED" and gate["reason"] == "reviewer_unavailable":
+            state["identities"] = merged_identities
             state["stages"]["design_review"] = {"status": "unavailable"}
             return _record_stop(
                 state,
@@ -178,19 +572,24 @@ def advance_stage(state, target_stage, evidence=None):
                 "reviewer_unavailable",
                 "Independent design reviewer unavailable; resume Stage 3 when available.",
             )
-        if ev.get("reviewer_type") != "independent":
-            raise ValueError("Stage 3 (design_review) requires reviewer_type='independent'.")
-        expected_plan_digest = state["stages"]["preflight"]["plan_digest"]
-        if ev.get("plan_digest") != expected_plan_digest:
-            raise ValueError("Stage 3 (design_review) plan_digest does not match Stage 2 preflight plan.")
-        verdict = ev.get("verdict")
-        if verdict not in ("approved", "changes_requested"):
-            raise ValueError("Stage 3 (design_review) requires verdict 'approved' or 'changes_requested'.")
+        if gate["status"] == "APPROVED" and gate["passed"] is True:
+            verdict = "approved"
+        elif gate["status"] == "CHANGES_REQUESTED":
+            verdict = "changes_requested"
+        else:
+            raise ValueError(_format_gate_error("design_review", gate))
+
+        state["identities"] = merged_identities
         state["stages"]["design_review"] = {
             "status": "passed" if verdict == "approved" else "changes_requested",
             "reviewer_type": "independent",
+            "reviewer_id": result["reviewer"]["id"],
+            "reviewer_context": result["reviewer"]["context_id"],
             "plan_digest": expected_plan_digest,
             "verdict": verdict,
+            "review_result": copy.deepcopy(result),
+            "review_packet": _persistable_packet_evidence(packet),
+            "gate_decision": copy.deepcopy(gate),
         }
         state["current_stage"] = "design_review"
         if verdict == "changes_requested":
@@ -218,15 +617,15 @@ def advance_stage(state, target_stage, evidence=None):
             raise ValueError(f"Authorization '{auth}' cannot enter Stage 4 (implement).")
         if cur != "design_review":
             raise ValueError(f"Cannot enter 'implement' from '{cur}' (Stage 3 design_review required).")
-        dr = state["stages"].get("design_review", {})
-        if dr.get("verdict") != "approved":
-            raise ValueError("Stage 4 (implement) requires an approved Stage 3 design_review.")
-        if dr.get("plan_digest") != state["stages"]["preflight"]["plan_digest"]:
-            raise ValueError("Stage 3 design_review is stale relative to Stage 2 preflight plan.")
+        merged_identities = _merge_identities(state, ev, ("author_id", "author_context"))
+        dr_errors, _dr_gate, dr_approved = _validate_review_stage_record(state, "design_review", merged_identities)
+        if not dr_approved or dr_errors:
+            detail = "; ".join(dr_errors) if dr_errors else "Stage 3 design_review is not approved."
+            raise ValueError(f"Stage 4 (implement) requires a valid approved Stage 3 design_review: {detail}")
         if not ev.get("eligibility_rechecked"):
             raise ValueError("Stage 4 (implement) requires eligibility_rechecked=True before claiming.")
         branch = ev.get("branch")
-        if not isinstance(branch, str) or not branch.strip() or branch.strip() in PROTECTED_BRANCHES:
+        if not _is_nonempty_str(branch) or branch.strip() in PROTECTED_BRANCHES:
             raise ValueError("Stage 4 (implement) requires an isolated non-default branch.")
         ext_owner = ev.get("existing_claim_owner")
         if ext_owner and ext_owner != state["run_id"]:
@@ -234,7 +633,7 @@ def advance_stage(state, target_stage, evidence=None):
         if state["claim"] is not None and state["claim"]["owner"] != state["run_id"]:
             raise ValueError(f"Claim owned by another run: {state['claim']['owner']}")
         candidate_digest = ev.get("candidate_digest")
-        if not isinstance(candidate_digest, str) or not candidate_digest.strip():
+        if not _is_nonempty_str(candidate_digest):
             raise ValueError("Stage 4 (implement) requires candidate_digest.")
         verif = ev.get("verification")
         if not isinstance(verif, dict) or verif.get("status") != "PASS":
@@ -242,14 +641,20 @@ def advance_stage(state, target_stage, evidence=None):
         if verif.get("candidate_digest") != candidate_digest:
             raise ValueError("Stage 4 (implement) verification is not bound to current candidate_digest.")
 
+        state["identities"] = merged_identities
         state["claim"] = {"owner": state["run_id"], "branch": branch.strip(), "issues": list(state["issues"])}
-        state["stages"]["implement"] = {
+        impl_rec = {
             "status": "passed",
             "branch": branch.strip(),
             "eligibility_rechecked": True,
             "candidate_digest": candidate_digest,
             "verification": verif,
         }
+        if merged_identities["author_id"] is not None:
+            impl_rec["author_id"] = merged_identities["author_id"]
+        if merged_identities["author_context"] is not None:
+            impl_rec["author_context"] = merged_identities["author_context"]
+        state["stages"]["implement"] = impl_rec
         state["current_stage"] = "implement"
         state["status"] = "in_progress"
         state["stop_reason"] = None
@@ -265,7 +670,29 @@ def advance_stage(state, target_stage, evidence=None):
         )
         if cur != "implement" and not can_retry_unavailable:
             raise ValueError(f"Cannot enter 'impl_review' from '{cur}'.")
-        if ev.get("reviewer_status") == "unavailable":
+        merged_identities = _merge_identities(state, ev, IDENTITY_KEYS)
+        result, packet, is_unavail = _extract_review_evidence("impl_review", ev)
+        expected_base_sha = state["stages"]["preflight"]["base_sha"]
+        expected_candidate = state["stages"]["implement"]["candidate_digest"]
+
+        gate = evaluate_review_gate(
+            result,
+            packet,
+            author_id=merged_identities["author_id"],
+            author_context=merged_identities["author_context"],
+            designer_id=merged_identities["designer_id"],
+            designer_context=merged_identities["designer_context"],
+            expected_review_kind="implementation",
+            expected_base_sha=expected_base_sha if not is_unavail else None,
+            expected_candidate_digest=expected_candidate if not is_unavail else None,
+            repo_root=ev.get("repo_root") if not is_unavail else None,
+            base_ref=ev.get("base_ref") if not is_unavail else None,
+            plan_text=ev.get("plan_text") if not is_unavail else None,
+            checks=ev.get("checks") if not is_unavail else None,
+            packet_freshness=ev.get("packet_freshness") if not is_unavail else None,
+        )
+        if gate["status"] == "STOPPED" and gate["reason"] == "reviewer_unavailable":
+            state["identities"] = merged_identities
             state["stages"]["impl_review"] = {"status": "unavailable"}
             return _record_stop(
                 state,
@@ -273,37 +700,28 @@ def advance_stage(state, target_stage, evidence=None):
                 "reviewer_unavailable",
                 "Fresh independent implementation reviewer unavailable; resume Stage 5 when available.",
             )
-        if ev.get("reviewer_type") != "independent":
-            raise ValueError("Stage 5 (impl_review) requires reviewer_type='independent'.")
-        author_ctx = ev.get("author_context")
-        reviewer_ctx = ev.get("reviewer_context")
-        if not isinstance(reviewer_ctx, str) or not reviewer_ctx.strip():
-            raise ValueError("Stage 5 (impl_review) requires non-empty reviewer_context.")
-        if author_ctx and reviewer_ctx == author_ctx:
-            raise ValueError("Stage 5 (impl_review) reviewer_context must be independent from author_context.")
-        if ev.get("implementer_verdict_excluded") is not True:
-            raise ValueError("Stage 5 (impl_review) requires implementer_verdict_excluded=True.")
-        expected_candidate = state["stages"]["implement"]["candidate_digest"]
-        if ev.get("candidate_digest") != expected_candidate:
-            raise ValueError("Stage 5 (impl_review) candidate_digest does not match Stage 4.")
-        packet_digest = ev.get("packet_digest")
-        if not isinstance(packet_digest, str) or not packet_digest.strip():
-            raise ValueError("Stage 5 (impl_review) requires non-empty packet_digest.")
-        verdict = ev.get("verdict")
-        blocking = ev.get("blocking_findings", 0)
-        if verdict not in ("approved", "changes_requested") or type(blocking) is not int or blocking < 0:
-            raise ValueError("Stage 5 (impl_review) requires valid verdict and non-negative integer blocking_findings.")
-        if verdict == "approved" and blocking > 0:
-            raise ValueError("Cannot approve Stage 5 (impl_review) with blocking_findings > 0.")
+        if gate["status"] == "APPROVED" and gate["passed"] is True:
+            verdict = "approved"
+        elif gate["status"] == "CHANGES_REQUESTED":
+            verdict = "changes_requested"
+        else:
+            raise ValueError(_format_gate_error("impl_review", gate))
 
+        blocking = _open_blocking_count(result)
+        state["identities"] = merged_identities
         state["stages"]["impl_review"] = {
             "status": "approved" if verdict == "approved" else "changes_requested",
             "reviewer_type": "independent",
-            "reviewer_context": reviewer_ctx,
-            "packet_digest": packet_digest,
+            "reviewer_id": result["reviewer"]["id"],
+            "reviewer_context": result["reviewer"]["context_id"],
+            "packet_digest": packet["packet_digest"],
             "candidate_digest": expected_candidate,
             "verdict": verdict,
             "blocking_findings": blocking,
+            "thread_id": result.get("thread_id"),
+            "review_result": copy.deepcopy(result),
+            "review_packet": _persistable_packet_evidence(packet),
+            "gate_decision": copy.deepcopy(gate),
         }
         state["current_stage"] = "impl_review"
         state["status"] = "in_progress"
@@ -333,11 +751,12 @@ def advance_stage(state, target_stage, evidence=None):
         )
         if not (allowed_from_impl or allowed_from_re or allowed_from_ci):
             raise ValueError(f"Cannot enter 'fix_reverify' from '{cur}'.")
+        merged_identities = _merge_identities(state, ev, ("author_id", "author_context"))
         addressed = ev.get("addressed_findings")
         if not isinstance(addressed, list) or not addressed:
             raise ValueError("Stage 6 (fix_reverify) requires non-empty addressed_findings.")
         new_digest = ev.get("candidate_digest")
-        if not isinstance(new_digest, str) or not new_digest.strip():
+        if not _is_nonempty_str(new_digest):
             raise ValueError("Stage 6 (fix_reverify) requires new candidate_digest.")
         verif = ev.get("verification")
         if not isinstance(verif, dict) or verif.get("status") != "PASS":
@@ -345,15 +764,23 @@ def advance_stage(state, target_stage, evidence=None):
         if verif.get("candidate_digest") != new_digest:
             raise ValueError("Stage 6 (fix_reverify) verification must match new candidate_digest.")
 
+        state["identities"] = merged_identities
         state["stages"]["fix_reverify"] = {
             "status": "passed",
             "addressed_findings": list(addressed),
             "candidate_digest": new_digest,
             "verification": verif,
         }
-        # Invalidate any prior re_review approval
-        if "re_review" in state["stages"]:
-            state["stages"]["re_review"] = {"status": "stale"}
+        # Invalidate any prior re_review approval while retaining prior review results for stall detection
+        prev_re = state["stages"].get("re_review")
+        if isinstance(prev_re, dict):
+            carried = list(prev_re.get("prior_results", []))
+            if isinstance(prev_re.get("review_result"), dict):
+                carried.append(prev_re["review_result"])
+            state["stages"]["re_review"] = {
+                "status": "stale",
+                "prior_results": _dedupe_dicts(carried),
+            }
         state["current_stage"] = "fix_reverify"
         state["status"] = "in_progress"
         state["stop_reason"] = None
@@ -369,36 +796,67 @@ def advance_stage(state, target_stage, evidence=None):
         )
         if cur != "fix_reverify" and not can_retry_unavailable:
             raise ValueError(f"Cannot enter 're_review' from '{cur}'.")
-        if ev.get("reviewer_status") == "unavailable":
-            state["stages"]["re_review"] = {"status": "unavailable"}
+        merged_identities = _merge_identities(state, ev, IDENTITY_KEYS)
+        result, packet, is_unavail = _extract_review_evidence("re_review", ev)
+        expected_base_sha = state["stages"]["preflight"]["base_sha"]
+        expected_candidate = state["stages"]["fix_reverify"]["candidate_digest"]
+        priors = _collect_stage7_prior_results(state, ev)
+        expected_thread_id = _resolve_stage7_expected_thread_id(state, ev) if not is_unavail else None
+
+        gate = evaluate_review_gate(
+            result,
+            packet,
+            author_id=merged_identities["author_id"],
+            author_context=merged_identities["author_context"],
+            designer_id=merged_identities["designer_id"],
+            designer_context=merged_identities["designer_context"],
+            prior_results=priors if not is_unavail else None,
+            expected_thread_id=expected_thread_id,
+            expected_review_kind="re-review",
+            expected_base_sha=expected_base_sha if not is_unavail else None,
+            expected_candidate_digest=expected_candidate if not is_unavail else None,
+            repo_root=ev.get("repo_root") if not is_unavail else None,
+            base_ref=ev.get("base_ref") if not is_unavail else None,
+            plan_text=ev.get("plan_text") if not is_unavail else None,
+            checks=ev.get("checks") if not is_unavail else None,
+            packet_freshness=ev.get("packet_freshness") if not is_unavail else None,
+        )
+        if gate["status"] == "STOPPED" and gate["reason"] == "reviewer_unavailable":
+            state["identities"] = merged_identities
+            state["stages"]["re_review"] = {
+                "status": "unavailable",
+                "prior_results": priors,
+            }
             return _record_stop(
                 state,
                 "re_review",
                 "reviewer_unavailable",
                 "Independent reviewer unavailable for Stage 7 (re_review); resume when available.",
             )
-        if ev.get("reviewer_type") != "independent":
-            raise ValueError("Stage 7 (re_review) requires reviewer_type='independent'.")
-        expected_candidate = state["stages"]["fix_reverify"]["candidate_digest"]
-        if ev.get("candidate_digest") != expected_candidate:
-            raise ValueError("Stage 7 (re_review) candidate_digest does not match Stage 6.")
-        packet_digest = ev.get("packet_digest")
-        if not isinstance(packet_digest, str) or not packet_digest.strip():
-            raise ValueError("Stage 7 (re_review) requires non-empty packet_digest.")
-        verdict = ev.get("verdict")
-        blocking = ev.get("blocking_findings", 0)
-        if verdict not in ("approved", "changes_requested") or type(blocking) is not int or blocking < 0:
-            raise ValueError("Stage 7 (re_review) requires valid verdict and non-negative integer blocking_findings.")
-        if verdict == "approved" and blocking > 0:
-            raise ValueError("Cannot approve Stage 7 (re_review) with blocking_findings > 0.")
+        if gate["status"] == "APPROVED" and gate["passed"] is True:
+            verdict = "approved"
+        elif gate["status"] == "CHANGES_REQUESTED":
+            verdict = "changes_requested"
+        else:
+            raise ValueError(_format_gate_error("re_review", gate))
 
+        blocking = _open_blocking_count(result)
+        state["identities"] = merged_identities
         state["stages"]["re_review"] = {
             "status": "approved" if verdict == "approved" else "changes_requested",
             "reviewer_type": "independent",
-            "packet_digest": packet_digest,
+            "reviewer_id": result["reviewer"]["id"],
+            "reviewer_context": result["reviewer"]["context_id"],
+            "packet_digest": packet["packet_digest"],
             "candidate_digest": expected_candidate,
             "verdict": verdict,
             "blocking_findings": blocking,
+            "thread_id": result.get("thread_id"),
+            "expected_thread_id": expected_thread_id,
+            "prior_results": priors,
+            "review_result": copy.deepcopy(result),
+            "review_packet": _persistable_packet_evidence(packet),
+            "gate_decision": copy.deepcopy(gate),
         }
         state["current_stage"] = "re_review"
         state["status"] = "in_progress"
@@ -419,10 +877,14 @@ def advance_stage(state, target_stage, evidence=None):
         )
         if cur not in ("impl_review", "re_review") and not can_confirm_merge:
             raise ValueError(f"Cannot enter 'pr_ci_merge' from '{cur}' (independent review required).")
+        identities = _extract_identities(state)
+        active_stage = _active_impl_stage_name(state)
+        rev_errors, _rev_gate, rev_approved = _validate_review_stage_record(state, active_stage, identities)
         approval = _active_impl_approval(state)
         active_digest = _active_candidate_digest(state)
-        if not approval or approval.get("verdict") != "approved" or approval.get("blocking_findings", 0) != 0:
-            raise ValueError("Stage 8 (pr_ci_merge) requires an approved independent implementation review.")
+        if not rev_approved or rev_errors or not approval:
+            detail = "; ".join(rev_errors) if rev_errors else "Active implementation review is not approved."
+            raise ValueError(f"Stage 8 (pr_ci_merge) requires an approved independent implementation review: {detail}")
         if approval.get("candidate_digest") != active_digest:
             raise ValueError("Implementation review is stale relative to current candidate_digest.")
         if ev.get("candidate_digest") and ev.get("candidate_digest") != approval.get("candidate_digest"):
@@ -432,7 +894,7 @@ def advance_stage(state, target_stage, evidence=None):
         head_sha = ev.get("head_sha")
         if type(pr_number) is not int or pr_number < 1:
             raise ValueError("Stage 8 (pr_ci_merge) requires positive integer pr_number.")
-        if not isinstance(head_sha, str) or not head_sha.strip():
+        if not _is_nonempty_str(head_sha):
             raise ValueError("Stage 8 (pr_ci_merge) requires non-empty head_sha.")
 
         if ev.get("ci_fix_required"):
@@ -502,9 +964,9 @@ def advance_stage(state, target_stage, evidence=None):
         cleanup_status = ev.get("cleanup_status")
         board_status = ev.get("board_status")
         next_ready = ev.get("next_ready")
-        if not isinstance(cleanup_status, str) or not cleanup_status.strip():
+        if not _is_nonempty_str(cleanup_status):
             raise ValueError("Stage 9 (reconcile_close) requires non-empty cleanup_status.")
-        if not isinstance(board_status, str) or not board_status.strip():
+        if not _is_nonempty_str(board_status):
             raise ValueError("Stage 9 (reconcile_close) requires non-empty board_status.")
         if not isinstance(next_ready, list):
             raise ValueError("Stage 9 (reconcile_close) requires next_ready list.")
@@ -529,7 +991,7 @@ def advance_stage(state, target_stage, evidence=None):
 
 
 def validate_run_state(state):
-    """Validate structural invariants of a persisted workflow state."""
+    """Validate structural invariants and re-evaluate persisted review gates of a workflow state."""
     errors = []
     if not isinstance(state, dict):
         return {"valid": False, "errors": ["State must be a JSON object"]}
@@ -541,19 +1003,47 @@ def validate_run_state(state):
         errors.append("invalid authorization")
     if state.get("current_stage") not in ("init", *STAGES, "completed"):
         errors.append("invalid current_stage")
-    stages = state.get("stages", {})
+
+    try:
+        identities = _extract_identities(state)
+    except ValueError as exc:
+        errors.append(str(exc))
+        identities = {k: None for k in IDENTITY_KEYS}
+
+    stages = state.get("stages")
+    if not isinstance(stages, dict):
+        errors.append("stages must be an object")
+        return {"valid": False, "errors": errors}
+
+    review_approved = {}
+    for stage_name in ("design_review", "impl_review", "re_review"):
+        if stage_name in stages:
+            st_errors, _gate, is_approved = _validate_review_stage_record(state, stage_name, identities)
+            errors.extend(st_errors)
+            review_approved[stage_name] = is_approved
+
     if "implement" in stages:
-        dr = stages.get("design_review", {})
-        if dr.get("verdict") != "approved":
-            errors.append("implement stage present without approved design_review")
-    if "pr_ci_merge" in stages and stages["pr_ci_merge"].get("merged"):
-        if state.get("authorization") != "merge":
-            errors.append("merged state present without merge authorization")
-        re_rev = stages.get("re_review")
-        impl_rev = stages.get("impl_review", {})
-        active = re_rev if re_rev and re_rev.get("status") not in (None, "not_needed") else impl_rev
-        if active.get("verdict") != "approved":
-            errors.append("merged state present without approved implementation review")
+        if "design_review" not in stages or not review_approved.get("design_review"):
+            errors.append("implement stage present without valid approved design_review")
+
+    if "fix_reverify" in stages or "re_review" in stages:
+        if "impl_review" not in stages:
+            errors.append("fix_reverify/re_review present without impl_review")
+
+    if "pr_ci_merge" in stages:
+        pr_stage = stages["pr_ci_merge"]
+        if not isinstance(pr_stage, dict):
+            errors.append("pr_ci_merge stage must be an object")
+        elif pr_stage.get("merged") or pr_stage.get("status") in ("ready_to_merge", "merged"):
+            if pr_stage.get("merged") and state.get("authorization") != "merge":
+                errors.append("merged state present without merge authorization")
+            active_name = _active_impl_stage_name(state)
+            active = stages.get(active_name)
+            if active_name not in stages or not review_approved.get(active_name):
+                errors.append(f"pr_ci_merge state present without valid approved {active_name}")
+            elif isinstance(active, dict) and active.get("candidate_digest") != _active_candidate_digest(state):
+                errors.append("active implementation review is stale relative to current candidate_digest")
+
     return {"valid": len(errors) == 0, "errors": errors}
 
 
@@ -563,6 +1053,7 @@ def resume_run(state, owner=None):
     if not validation["valid"]:
         raise ValueError("Cannot resume invalid state: " + "; ".join(validation["errors"]))
 
+    identities = _extract_identities(state)
     claim = state.get("claim")
     expected_owner = owner or state["run_id"]
     if claim is not None:
@@ -573,6 +1064,7 @@ def resume_run(state, owner=None):
                 "resume_stage": state["current_stage"],
                 "claim_action": "conflict",
                 "claim": claim,
+                "identities": identities,
                 "next_action": f"Claim is held by '{claim['owner']}'; do not double-claim.",
             }
         claim_action = "reused"
@@ -586,6 +1078,7 @@ def resume_run(state, owner=None):
             "resume_stage": "completed",
             "claim_action": claim_action,
             "claim": claim,
+            "identities": identities,
             "next_action": "Run already completed.",
         }
 
@@ -596,5 +1089,6 @@ def resume_run(state, owner=None):
         "stop_reason": state.get("stop_reason"),
         "claim_action": claim_action,
         "claim": claim,
+        "identities": identities,
         "next_action": state.get("next_action", f"Continue from {cur}."),
     }

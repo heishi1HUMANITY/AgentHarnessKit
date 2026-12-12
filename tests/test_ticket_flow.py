@@ -319,9 +319,91 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(analyze_backlog(err_snap)["status"], "INCOMPLETE_DATA")
 
 
+def _wf_packet(kind="implementation", base_sha="abc123", plan_sha="plan-1", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"):
+    packet = {
+        "version": 1,
+        "kind": kind,
+        "base_sha": base_sha,
+        "plan_sha256": plan_sha if kind == "design" else None,
+        "candidate_digest": cand,
+        "packet_digest": pkt,
+        "checks_digest": chk,
+        "implementer_verdict_excluded": kind != "re-review",
+    }
+    return packet
+
+
+def _wf_result(
+    kind="implementation",
+    disp="approved",
+    reviewer_id="rev-impl-2",
+    reviewer_context="ctx-rev-impl-2",
+    reviewer_kind="independent_agent",
+    base_sha="abc123",
+    plan_digest=None,
+    cand="cand-v1",
+    pkt="pkt-v1",
+    chk="chk-v1",
+    findings=None,
+    thread_id=None,
+    read_only=True,
+    read_only_verified=True,
+):
+    binding = {"base_sha": base_sha}
+    if kind == "design":
+        binding["plan_digest"] = plan_digest
+        if pkt is not None:
+            binding["packet_digest"] = pkt
+    else:
+        binding["candidate_digest"] = cand
+        binding["packet_digest"] = pkt
+        binding["checks_digest"] = chk
+    res = {
+        "version": 1,
+        "review_kind": kind,
+        "disposition": disp,
+        "reviewer": {
+            "id": reviewer_id,
+            "kind": reviewer_kind,
+            "context_id": reviewer_context,
+            "read_only": read_only,
+            "capabilities": ["review"],
+        },
+        "binding": binding,
+        "findings": list(findings) if findings is not None else [],
+        "read_only_verified": read_only_verified,
+    }
+    if thread_id is not None:
+        res["thread_id"] = thread_id
+    return res
+
+
+def _wf_finding(fid="F1", fp="fp-edge-case", severity="major", status="open"):
+    return {
+        "id": fid,
+        "fingerprint": fp,
+        "severity": severity,
+        "path": "tools/workflow.py",
+        "line": 10,
+        "evidence": "Observed edge case failure.",
+        "trigger": "Call with edge input",
+        "required_action": "Handle edge input",
+        "status": status,
+    }
+
+
 class WorkflowContractTests(unittest.TestCase):
-    def _to_stage4(self, authorization="merge"):
-        st = init_run([13], mode="next", authorization=authorization, run_id="run-1")
+    def _to_stage4(self, authorization="merge", run_id="run-1"):
+        st = init_run(
+            [13],
+            mode="next",
+            authorization=authorization,
+            run_id=run_id,
+            designer_id="designer-1",
+            designer_context="ctx-designer-1",
+            author_id="author-1",
+            author_context="ctx-author-1",
+        )
         advance_stage(st, "select", {"eligible": True})
         advance_stage(st, "preflight", {
             "base_sha": "abc123",
@@ -330,11 +412,16 @@ class WorkflowContractTests(unittest.TestCase):
             "verification_plan": "Run unittest",
         })
         plan_digest = st["stages"]["preflight"]["plan_digest"]
-        advance_stage(st, "design_review", {
-            "reviewer_type": "independent",
-            "plan_digest": plan_digest,
-            "verdict": "approved",
-        })
+        d_pkt = _wf_packet(kind="design", base_sha="abc123", plan_sha=plan_digest, pkt="dpkt-1")
+        d_res = _wf_result(
+            kind="design",
+            reviewer_id="rev-design-1",
+            reviewer_context="ctx-rev-design-1",
+            base_sha="abc123",
+            plan_digest=plan_digest,
+            pkt="dpkt-1",
+        )
+        advance_stage(st, "design_review", {"review_result": d_res, "review_packet": d_pkt})
         advance_stage(st, "implement", {
             "eligibility_rechecked": True,
             "branch": "feat/issue-13",
@@ -346,16 +433,9 @@ class WorkflowContractTests(unittest.TestCase):
     def test_happy_path_and_fix_loop_to_completion(self):
         # Clean path: Stage 5 approved -> Stage 8 -> Stage 9
         st = self._to_stage4(authorization="merge")
-        advance_stage(st, "impl_review", {
-            "reviewer_type": "independent",
-            "author_context": "author-1",
-            "reviewer_context": "reviewer-2",
-            "implementer_verdict_excluded": True,
-            "candidate_digest": "cand-v1",
-            "packet_digest": "pkt-v1",
-            "verdict": "approved",
-            "blocking_findings": 0,
-        })
+        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        i_res = _wf_result(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        advance_stage(st, "impl_review", {"review_result": i_res, "review_packet": i_pkt})
         self.assertEqual(st["stages"]["fix_reverify"]["status"], "not_needed")
         advance_stage(st, "pr_ci_merge", {
             "pr_number": 101,
@@ -378,29 +458,36 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertTrue(validate_run_state(st)["valid"])
 
         # Fix loop path: Stage 5 changes_requested -> Stage 6 -> Stage 7 -> Stage 8
-        st2 = self._to_stage4(authorization="merge")
-        advance_stage(st2, "impl_review", {
-            "reviewer_type": "independent",
-            "author_context": "author-1",
-            "reviewer_context": "reviewer-2",
-            "implementer_verdict_excluded": True,
-            "candidate_digest": "cand-v1",
-            "packet_digest": "pkt-v1",
-            "verdict": "changes_requested",
-            "blocking_findings": 1,
-        })
+        st2 = self._to_stage4(authorization="merge", run_id="run-2")
+        i_res_cr = _wf_result(
+            kind="implementation",
+            disp="changes_requested",
+            base_sha="abc123",
+            cand="cand-v1",
+            pkt="pkt-v1",
+            chk="chk-v1",
+            thread_id="thread-13",
+            findings=[_wf_finding(status="open")],
+        )
+        advance_stage(st2, "impl_review", {"review_result": i_res_cr, "review_packet": i_pkt})
+        self.assertTrue(validate_run_state(st2)["valid"])
         advance_stage(st2, "fix_reverify", {
             "addressed_findings": ["Fixed edge case"],
             "candidate_digest": "cand-v2",
             "verification": {"status": "PASS", "candidate_digest": "cand-v2"},
         })
-        advance_stage(st2, "re_review", {
-            "reviewer_type": "independent",
-            "candidate_digest": "cand-v2",
-            "packet_digest": "pkt-v2",
-            "verdict": "approved",
-            "blocking_findings": 0,
-        })
+        re_pkt = _wf_packet(kind="re-review", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2")
+        re_res = _wf_result(
+            kind="re-review",
+            disp="approved",
+            base_sha="abc123",
+            cand="cand-v2",
+            pkt="pkt-v2",
+            chk="chk-v2",
+            thread_id="thread-13",
+            findings=[_wf_finding(status="resolved")],
+        )
+        advance_stage(st2, "re_review", {"review_result": re_res, "review_packet": re_pkt})
         advance_stage(st2, "pr_ci_merge", {
             "pr_number": 102,
             "head_sha": "head-2",
@@ -410,6 +497,7 @@ class WorkflowContractTests(unittest.TestCase):
             "merged": True,
         })
         self.assertEqual(st2["stages"]["pr_ci_merge"]["merged"], True)
+        self.assertTrue(validate_run_state(st2)["valid"])
 
     def test_gate_blocks_bypass_self_review_stale_diff_and_skipped_ci(self):
         # Cannot skip Stage 3 design review
@@ -431,16 +519,17 @@ class WorkflowContractTests(unittest.TestCase):
 
         # Self-review blocked at Stage 5
         st2 = self._to_stage4(authorization="merge")
+        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        self_res = _wf_result(
+            kind="implementation",
+            reviewer_kind="self",
+            base_sha="abc123",
+            cand="cand-v1",
+            pkt="pkt-v1",
+            chk="chk-v1",
+        )
         with self.assertRaises(ValueError):
-            advance_stage(st2, "impl_review", {
-                "reviewer_type": "self",
-                "author_context": "a1",
-                "reviewer_context": "r2",
-                "implementer_verdict_excluded": True,
-                "candidate_digest": "cand-v1",
-                "packet_digest": "pkt-v1",
-                "verdict": "approved",
-            })
+            advance_stage(st2, "impl_review", {"review_result": self_res, "review_packet": i_pkt})
 
         # Skipping Stage 5 blocked
         with self.assertRaises(ValueError):
@@ -453,15 +542,8 @@ class WorkflowContractTests(unittest.TestCase):
             })
 
         # Approve Stage 5, then fail Stage 8 on changed diff or skipped CI
-        advance_stage(st2, "impl_review", {
-            "reviewer_type": "independent",
-            "author_context": "a1",
-            "reviewer_context": "r2",
-            "implementer_verdict_excluded": True,
-            "candidate_digest": "cand-v1",
-            "packet_digest": "pkt-v1",
-            "verdict": "approved",
-        })
+        ok_res = _wf_result(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        advance_stage(st2, "impl_review", {"review_result": ok_res, "review_packet": i_pkt})
         with self.assertRaises(ValueError):
             advance_stage(st2, "pr_ci_merge", {
                 "pr_number": 1,
@@ -483,7 +565,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_authorizations_stop_states_and_resume_without_double_claim(self):
         # plan_only stops after Stage 3 and cannot enter Stage 4
-        st_plan = init_run([13], mode="plan_only", authorization="plan_only")
+        st_plan = init_run([13], mode="plan_only", authorization="plan_only", designer_id="d1", designer_context="ctx-d1")
         advance_stage(st_plan, "select", {"eligible": True})
         advance_stage(st_plan, "preflight", {
             "base_sha": "abc",
@@ -491,10 +573,10 @@ class WorkflowContractTests(unittest.TestCase):
             "baseline_checks": {"status": "PASS"},
             "verification_plan": "Run unittest",
         })
+        pd = st_plan["stages"]["preflight"]["plan_digest"]
         advance_stage(st_plan, "design_review", {
-            "reviewer_type": "independent",
-            "plan_digest": st_plan["stages"]["preflight"]["plan_digest"],
-            "verdict": "approved",
+            "review_result": _wf_result(kind="design", reviewer_id="rev-d", reviewer_context="ctx-rev-d", base_sha="abc", plan_digest=pd, pkt="dp1"),
+            "review_packet": _wf_packet(kind="design", base_sha="abc", plan_sha=pd, pkt="dp1"),
         })
         self.assertEqual(st_plan["status"], "stopped")
         self.assertEqual(st_plan["stop_reason"], "plan_only_complete")
@@ -504,13 +586,8 @@ class WorkflowContractTests(unittest.TestCase):
         # implement stops before merge when awaiting_merge_authority
         st_impl = self._to_stage4(authorization="implement")
         advance_stage(st_impl, "impl_review", {
-            "reviewer_type": "independent",
-            "author_context": "a1",
-            "reviewer_context": "r2",
-            "implementer_verdict_excluded": True,
-            "candidate_digest": "cand-v1",
-            "packet_digest": "pkt-v1",
-            "verdict": "approved",
+            "review_result": _wf_result(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"),
+            "review_packet": _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"),
         })
         advance_stage(st_impl, "pr_ci_merge", {
             "pr_number": 7,
@@ -522,10 +599,12 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(st_impl["status"], "stopped")
         self.assertEqual(st_impl["stop_reason"], "awaiting_merge_authority")
 
-        # Resume reuses claim without double-claiming, and blocks another owner
+        # Resume reuses claim without double-claiming, retains identities, and blocks another owner
         resumed = resume_run(st_impl)
         self.assertEqual(resumed["status"], "RESUMABLE")
         self.assertEqual(resumed["claim_action"], "reused")
+        self.assertEqual(resumed["identities"]["designer_context"], "ctx-designer-1")
+        self.assertEqual(resumed["identities"]["author_context"], "ctx-author-1")
         self.assertEqual(resume_run(st_impl, owner="other-session")["status"], "BLOCKED")
 
     def test_resume_from_unavailable_reviewer_and_merge_confirmation(self):
@@ -537,15 +616,17 @@ class WorkflowContractTests(unittest.TestCase):
             "acceptance_criteria": ["AC1"],
             "baseline_checks": {"status": "PASS"},
             "verification_plan": "Run unittest",
+            "designer_id": "d1",
+            "designer_context": "ctx-d1",
         })
         advance_stage(st, "design_review", {"reviewer_status": "unavailable"})
         self.assertEqual(st["status"], "stopped")
         self.assertEqual(st["stop_reason"], "reviewer_unavailable")
+        self.assertTrue(validate_run_state(st)["valid"])
         plan_digest = st["stages"]["preflight"]["plan_digest"]
         advance_stage(st, "design_review", {
-            "reviewer_type": "independent",
-            "plan_digest": plan_digest,
-            "verdict": "approved",
+            "review_result": _wf_result(kind="design", reviewer_id="rev-d", reviewer_context="ctx-rev-d", base_sha="abc", plan_digest=plan_digest, pkt="dp1"),
+            "review_packet": _wf_packet(kind="design", base_sha="abc", plan_sha=plan_digest, pkt="dp1"),
         })
         self.assertEqual(st["status"], "in_progress")
 
@@ -555,17 +636,15 @@ class WorkflowContractTests(unittest.TestCase):
             "branch": "feat/issue-13",
             "candidate_digest": "cand-1",
             "verification": {"status": "PASS", "candidate_digest": "cand-1"},
+            "author_id": "a1",
+            "author_context": "ctx-a1",
         })
         advance_stage(st, "impl_review", {"reviewer_status": "unavailable"})
         self.assertEqual(st["stop_reason"], "reviewer_unavailable")
+        self.assertTrue(validate_run_state(st)["valid"])
         advance_stage(st, "impl_review", {
-            "reviewer_type": "independent",
-            "author_context": "a1",
-            "reviewer_context": "r2",
-            "implementer_verdict_excluded": True,
-            "candidate_digest": "cand-1",
-            "packet_digest": "pkt-1",
-            "verdict": "approved",
+            "review_result": _wf_result(kind="implementation", base_sha="abc", cand="cand-1", pkt="pkt-1", chk="chk-1"),
+            "review_packet": _wf_packet(kind="implementation", base_sha="abc", cand="cand-1", pkt="pkt-1", chk="chk-1"),
         })
 
         # Stop at pr_ci_merge awaiting confirmation -> re-enter with merged=True -> Stage 9
@@ -593,6 +672,323 @@ class WorkflowContractTests(unittest.TestCase):
             "next_ready": [16, 17],
         })
         self.assertEqual(st["status"], "completed")
+        self.assertTrue(validate_run_state(st)["valid"])
+
+    def test_summary_flags_rejected_cross_kind_and_atomic_identity_retention(self):
+        # Stage 2 rejects blank or non-string plan_digest
+        st0 = init_run([13], authorization="merge")
+        advance_stage(st0, "select", {"eligible": True})
+        for bad_pd in ("", "   ", 123):
+            with self.assertRaises(ValueError):
+                advance_stage(st0, "preflight", {
+                    "base_sha": "abc123",
+                    "acceptance_criteria": ["AC1"],
+                    "baseline_checks": {"status": "PASS"},
+                    "verification_plan": "Run unittest",
+                    "plan_digest": bad_pd,
+                })
+        advance_stage(st0, "preflight", {
+            "base_sha": "abc123",
+            "acceptance_criteria": ["AC1"],
+            "baseline_checks": {"status": "PASS"},
+            "verification_plan": "Run unittest",
+            "designer_id": "designer-1",
+            "designer_context": "ctx-designer-1",
+        })
+        pd = st0["stages"]["preflight"]["plan_digest"]
+
+        # Stage 3 rejects summary flags alone (no mutation)
+        with self.assertRaises(ValueError):
+            advance_stage(st0, "design_review", {
+                "reviewer_type": "independent",
+                "plan_digest": pd,
+                "verdict": "approved",
+            })
+        self.assertEqual(st0["current_stage"], "preflight")
+
+        # Stage 3 rejects cross-kind implementation payload and wrong-kind unavailable payload
+        with self.assertRaises(ValueError):
+            advance_stage(st0, "design_review", {
+                "review_result": _wf_result(kind="implementation", base_sha="abc123"),
+                "review_packet": _wf_packet(kind="implementation", base_sha="abc123"),
+            })
+        with self.assertRaises(ValueError):
+            advance_stage(st0, "design_review", {
+                "review_result": {"version": 1, "review_kind": "implementation", "reviewer_status": "unavailable"},
+            })
+
+        # Atomic identity merge: rejected Stage 3 must NOT mutate state["identities"]
+        bad_design_res = _wf_result(
+            kind="design",
+            reviewer_id="designer-1",
+            reviewer_context="ctx-other",
+            base_sha="abc123",
+            plan_digest=pd,
+            pkt="dp-1",
+        )
+        with self.assertRaises(ValueError):
+            advance_stage(st0, "design_review", {
+                "review_result": bad_design_res,
+                "review_packet": _wf_packet(kind="design", base_sha="abc123", plan_sha=pd, pkt="dp-1"),
+                "author_id": "should-not-persist",
+                "author_context": "ctx-should-not-persist",
+            })
+        self.assertIsNone(st0["identities"]["author_id"])
+        self.assertIsNone(st0["identities"]["author_context"])
+
+        # Rejects implementer_verdict_excluded=False or forbidden verdict keys at Stage 3
+        bad_dpkt = _wf_packet(kind="design", base_sha="abc123", plan_sha=pd, pkt="dp-1")
+        bad_dpkt["implementer_verdict_excluded"] = False
+        ok_dres = _wf_result(kind="design", reviewer_id="rev-d", reviewer_context="ctx-rev-d", base_sha="abc123", plan_digest=pd, pkt="dp-1")
+        with self.assertRaises(ValueError):
+            advance_stage(st0, "design_review", {"review_result": ok_dres, "review_packet": bad_dpkt})
+
+        # Approve Stage 3 cleanly, advance Stage 4 with author identity
+        advance_stage(st0, "design_review", {
+            "review_result": ok_dres,
+            "review_packet": _wf_packet(kind="design", base_sha="abc123", plan_sha=pd, pkt="dp-1"),
+        })
+        advance_stage(st0, "implement", {
+            "eligibility_rechecked": True,
+            "branch": "feat/issue-13",
+            "candidate_digest": "cand-v1",
+            "verification": {"status": "PASS", "candidate_digest": "cand-v1"},
+            "author_id": "author-1",
+            "author_context": "ctx-author-1",
+        })
+
+        # Simulate persistence across session reload + resume
+        reloaded = json.loads(json.dumps(st0))
+        resumed = resume_run(reloaded)
+        self.assertEqual(resumed["identities"]["designer_id"], "designer-1")
+        self.assertEqual(resumed["identities"]["designer_context"], "ctx-designer-1")
+        self.assertEqual(resumed["identities"]["author_id"], "author-1")
+        self.assertEqual(resumed["identities"]["author_context"], "ctx-author-1")
+
+        # Stage 5 rejects summary flags alone
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "impl_review", {
+                "reviewer_type": "independent",
+                "author_context": "ctx-author-1",
+                "reviewer_context": "ctx-rev-2",
+                "implementer_verdict_excluded": True,
+                "candidate_digest": "cand-v1",
+                "packet_digest": "pkt-v1",
+                "verdict": "approved",
+            })
+
+        # Stage 5 rejects same-designer context using retained designer_context WITHOUT re-passing it
+        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        same_designer_res = _wf_result(
+            kind="implementation",
+            reviewer_id="other-id",
+            reviewer_context="ctx-designer-1",
+            base_sha="abc123",
+            cand="cand-v1",
+            pkt="pkt-v1",
+            chk="chk-v1",
+        )
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "impl_review", {"review_result": same_designer_res, "review_packet": i_pkt})
+        self.assertEqual(reloaded["current_stage"], "implement")
+
+        # Cannot override already recorded designer_id / author_id
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "impl_review", {
+                "review_result": _wf_result(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"),
+                "review_packet": i_pkt,
+                "designer_id": "spoofed-designer",
+            })
+
+        # Stage 5 rejects re-review kind and wrong-kind unavailable payload
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "impl_review", {
+                "review_result": _wf_result(kind="re-review", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"),
+                "review_packet": _wf_packet(kind="re-review", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"),
+            })
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "impl_review", {
+                "review_result": {"version": 1, "review_kind": "design", "reviewer_status": "unavailable"},
+            })
+
+        # Advance Stage 5 changes_requested -> Stage 6 -> Stage 7 rejects summary flags & implementation kind
+        advance_stage(reloaded, "impl_review", {
+            "review_result": _wf_result(
+                kind="implementation",
+                disp="changes_requested",
+                base_sha="abc123",
+                cand="cand-v1",
+                pkt="pkt-v1",
+                chk="chk-v1",
+                thread_id="t-38",
+                findings=[_wf_finding(status="open")],
+            ),
+            "review_packet": i_pkt,
+        })
+        advance_stage(reloaded, "fix_reverify", {
+            "addressed_findings": ["F1"],
+            "candidate_digest": "cand-v2",
+            "verification": {"status": "PASS", "candidate_digest": "cand-v2"},
+        })
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "re_review", {
+                "reviewer_type": "independent",
+                "candidate_digest": "cand-v2",
+                "packet_digest": "pkt-v2",
+                "verdict": "approved",
+            })
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "re_review", {
+                "review_result": _wf_result(kind="implementation", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2"),
+                "review_packet": _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2"),
+            })
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "re_review", {
+                "review_result": {"version": 1, "review_kind": "implementation", "reviewer_status": "unavailable"},
+            })
+        # Conflicting explicit thread_id vs persisted Stage 5 thread_id rejected
+        with self.assertRaises(ValueError):
+            advance_stage(reloaded, "re_review", {
+                "review_result": _wf_result(
+                    kind="re-review", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2",
+                    thread_id="t-38", findings=[_wf_finding(status="resolved")],
+                ),
+                "review_packet": _wf_packet(kind="re-review", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2"),
+                "expected_thread_id": "t-other",
+            })
+
+    def test_reload_validation_rejects_tampered_approvals_fallback_and_illegal_statuses(self):
+        # 1. Summary-flag-only stage records fail validate_run_state and resume_run
+        st = self._to_stage4(authorization="merge")
+        tampered_dr = json.loads(json.dumps(st))
+        tampered_dr["stages"]["design_review"] = {
+            "status": "passed",
+            "reviewer_type": "independent",
+            "plan_digest": tampered_dr["stages"]["preflight"]["plan_digest"],
+            "verdict": "approved",
+        }
+        self.assertFalse(validate_run_state(tampered_dr)["valid"])
+        with self.assertRaises(ValueError):
+            resume_run(tampered_dr)
+
+        # 2. Tampered Stage 3 same-designer blocks validate_run_state and Stage 4
+        st_dr = init_run([13], authorization="merge", designer_id="d1", designer_context="ctx-d1")
+        advance_stage(st_dr, "select", {"eligible": True})
+        advance_stage(st_dr, "preflight", {
+            "base_sha": "abc123",
+            "acceptance_criteria": ["AC1"],
+            "baseline_checks": {"status": "PASS"},
+            "verification_plan": "Run unittest",
+        })
+        pd = st_dr["stages"]["preflight"]["plan_digest"]
+        advance_stage(st_dr, "design_review", {
+            "review_result": _wf_result(kind="design", reviewer_id="rev-d", reviewer_context="ctx-rev-d", base_sha="abc123", plan_digest=pd, pkt="dp-1"),
+            "review_packet": _wf_packet(kind="design", base_sha="abc123", plan_sha=pd, pkt="dp-1"),
+        })
+        st_dr["stages"]["design_review"]["review_result"]["reviewer"]["context_id"] = "ctx-d1"
+        self.assertFalse(validate_run_state(st_dr)["valid"])
+        with self.assertRaises(ValueError):
+            advance_stage(st_dr, "implement", {
+                "eligibility_rechecked": True,
+                "branch": "feat/13",
+                "candidate_digest": "c1",
+                "verification": {"status": "PASS", "candidate_digest": "c1"},
+            })
+
+        # 3. Persisted Stage 5 tampering (self-review, missing binding, open major, cross-kind)
+        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        i_res = _wf_result(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        advance_stage(st, "impl_review", {"review_result": i_res, "review_packet": i_pkt})
+        self.assertTrue(validate_run_state(st)["valid"])
+
+        for mutate in (
+            lambda s: s["stages"]["impl_review"]["review_result"]["reviewer"].__setitem__("kind", "self"),
+            lambda s: s["stages"]["impl_review"]["review_result"]["binding"].__setitem__("candidate_digest", "  "),
+            lambda s: s["stages"]["impl_review"]["review_result"]["findings"].append(_wf_finding(status="open")),
+            lambda s: (
+                s["stages"]["impl_review"]["review_result"].__setitem__("review_kind", "re-review"),
+                s["stages"]["impl_review"]["review_packet"].__setitem__("kind", "re-review"),
+            ),
+        ):
+            bad = json.loads(json.dumps(st))
+            mutate(bad)
+            self.assertFalse(validate_run_state(bad)["valid"])
+            with self.assertRaises(ValueError):
+                advance_stage(bad, "pr_ci_merge", {
+                    "pr_number": 9,
+                    "head_sha": "h9",
+                    "ci_status": "PASS",
+                    "ci_head_sha": "h9",
+                    "merged": True,
+                })
+
+        # 4. D2 fallback tamper: after CI-fix loop runs Stage 6 on SAME candidate_digest,
+        # deleting re_review or forging re_review.status='not_needed' must NOT fall back to impl_review!
+        st_ci = json.loads(json.dumps(st))
+        advance_stage(st_ci, "pr_ci_merge", {"pr_number": 9, "head_sha": "h9", "ci_fix_required": True, "ci_status": "FAIL"})
+        advance_stage(st_ci, "fix_reverify", {
+            "addressed_findings": ["CI flake"],
+            "candidate_digest": "cand-v1",
+            "verification": {"status": "PASS", "candidate_digest": "cand-v1"},
+        })
+        self.assertTrue(validate_run_state(st_ci)["valid"])
+        for tamper_re in (
+            lambda s: s["stages"].pop("re_review", None),
+            lambda s: s["stages"].__setitem__("re_review", {"status": "not_needed"}),
+        ):
+            bad_ci = json.loads(json.dumps(st_ci))
+            tamper_re(bad_ci)
+            bad_ci["stages"]["pr_ci_merge"] = {
+                "status": "merged",
+                "pr_number": 9,
+                "head_sha": "h9",
+                "ci_required": True,
+                "ci_status": "PASS",
+                "ci_head_sha": "h9",
+                "merged": True,
+                "ci_fix_required": False,
+            }
+            self.assertFalse(validate_run_state(bad_ci)["valid"])
+
+        # 5. Illegal per-stage statuses, mismatched (status, verdict), and missing impl_review
+        for bad_mut in (
+            lambda s: s["stages"].__setitem__("design_review", {"status": "not_needed"}),
+            lambda s: s["stages"].__setitem__("impl_review", {"status": "not_needed"}),
+            lambda s: s["stages"].__setitem__("impl_review", {"status": "stale"}),
+            lambda s: s["stages"].__setitem__("design_review", {"status": "unavailable", "verdict": "approved"}),
+            lambda s: s["stages"]["impl_review"].__setitem__("verdict", "changes_requested"),
+            lambda s: s["stages"].pop("impl_review"),
+        ):
+            bad_st = json.loads(json.dumps(st))
+            bad_mut(bad_st)
+            self.assertFalse(validate_run_state(bad_st)["valid"])
+
+        # 6. Stage 7 expected_thread_id persistence on reload (when Stage 5 had no thread_id)
+        st_tid = self._to_stage4(authorization="merge", run_id="run-tid")
+        advance_stage(st_tid, "impl_review", {
+            "review_result": _wf_result(
+                kind="implementation", disp="changes_requested", base_sha="abc123",
+                cand="cand-v1", pkt="pkt-v1", chk="chk-v1", findings=[_wf_finding(status="open")],
+            ),
+            "review_packet": i_pkt,
+        })
+        advance_stage(st_tid, "fix_reverify", {
+            "addressed_findings": ["F1"],
+            "candidate_digest": "cand-v2",
+            "verification": {"status": "PASS", "candidate_digest": "cand-v2"},
+        })
+        advance_stage(st_tid, "re_review", {
+            "review_result": _wf_result(
+                kind="re-review", disp="approved", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2",
+                thread_id="custom-thread-7", findings=[_wf_finding(status="resolved")],
+            ),
+            "review_packet": _wf_packet(kind="re-review", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2"),
+            "expected_thread_id": "custom-thread-7",
+        })
+        self.assertTrue(validate_run_state(st_tid)["valid"])
+        tampered_tid = json.loads(json.dumps(st_tid))
+        tampered_tid["stages"]["re_review"]["review_result"]["thread_id"] = "hijacked-thread"
+        self.assertFalse(validate_run_state(tampered_tid)["valid"])
 
 
 class ReviewPacketAndCLITests(unittest.TestCase):
@@ -677,3 +1073,328 @@ class ReviewPacketAndCLITests(unittest.TestCase):
         invoke_cli("run", "advance", "--state", state_path, "--stage", "select", "--evidence", ev_path)
         resumed = json.loads(invoke_cli("run", "resume", "--state", state_path).stdout)
         self.assertEqual(resumed["resume_stage"], "select")
+
+    def test_cli_parity_identical_fixtures_for_review_validate_and_run_advance(self):
+        repo = self._make_repo()
+        base_sha = _git(repo, "rev-parse", "main")
+        work = Path(mkdtemp(prefix="kit-cli-parity-"))
+        self.addCleanup(_rmtree_readonly, work)
+
+        def write_json(name, obj):
+            p = work / name
+            p.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+            return p
+
+        # Generate real design packet via CLI
+        plan_file = work / "plan.md"
+        plan_file.write_text("# Plan\nRun unittest.\n", encoding="utf-8")
+        dpkt_path = work / "design-packet.json"
+        invoke_cli(
+            "packet", "--repo-root", repo, "--issue", "38", "--base", "main",
+            "--kind", "design", "--criteria", "AC1", "--plan", plan_file, "--out", dpkt_path,
+        )
+        dpkt = json.loads(dpkt_path.read_text(encoding="utf-8"))
+
+        state_path = work / "state.json"
+        invoke_cli(
+            "run", "init", "--state", state_path, "--issue", "38", "--authorization", "merge",
+            "--designer-id", "designer-1", "--designer-context", "ctx-designer-1",
+            "--author-id", "author-1", "--author-context", "ctx-author-1",
+        )
+        invoke_cli("run", "advance", "--state", state_path, "--stage", "select", "--evidence", write_json("ev-select.json", {"eligible": True}))
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "preflight",
+            "--evidence", write_json("ev-preflight.json", {
+                "base_sha": base_sha,
+                "acceptance_criteria": ["AC1"],
+                "baseline_checks": {"status": "PASS"},
+                "verification_plan": "Run unittest",
+                "plan_digest": dpkt["plan_sha256"],
+            }),
+        )
+
+        # 1. Stage 3 same-designer rejected identically on both CLIs; state does not advance
+        bad_design = write_json("design-same-designer.json", _wf_result(
+            kind="design", reviewer_id="rev-d", reviewer_context="ctx-designer-1",
+            base_sha=dpkt["base_sha"], plan_digest=dpkt["plan_sha256"], pkt=dpkt["packet_digest"],
+        ))
+        rv_bad_d = json.loads(invoke_cli(
+            "review", "validate", "--result", bad_design, "--packet", dpkt_path,
+            "--designer-id", "designer-1", "--designer-context", "ctx-designer-1", code=1,
+        ).stdout)
+        self.assertEqual(rv_bad_d["reason"], "reviewer_context_same_as_designer")
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "design_review",
+            "--result", bad_design, "--packet", dpkt_path, code=1,
+        )
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "preflight")
+
+        # 2. Stage 3 reviewer_unavailable stop (both exit 2) and clean recovery
+        unavail_d = write_json("design-unavail.json", {"version": 1, "review_kind": "design", "reviewer_status": "unavailable"})
+        rv_unavail = json.loads(invoke_cli("review", "validate", "--result", unavail_d, "--packet", dpkt_path, code=2).stdout)
+        self.assertEqual(rv_unavail["reason"], "reviewer_unavailable")
+        adv_unavail = json.loads(invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "design_review", "--result", unavail_d, code=2,
+        ).stdout)
+        self.assertEqual(adv_unavail["stop_reason"], "reviewer_unavailable")
+        self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
+
+        ok_design = write_json("design-ok.json", _wf_result(
+            kind="design", reviewer_id="rev-design", reviewer_context="ctx-rev-design",
+            base_sha=dpkt["base_sha"], plan_digest=dpkt["plan_sha256"], pkt=dpkt["packet_digest"],
+        ))
+        self.assertTrue(json.loads(invoke_cli(
+            "review", "validate", "--result", ok_design, "--packet", dpkt_path,
+            "--designer-id", "designer-1", "--designer-context", "ctx-designer-1",
+            "--repo-root", repo, "--base", "main", "--plan", plan_file,
+        ).stdout)["passed"])
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "design_review",
+            "--result", ok_design, "--packet", dpkt_path,
+            "--repo-root", repo, "--base", "main", "--plan", plan_file,
+        )
+        self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
+
+        # Commit change and generate real implementation packet
+        (repo / "app.py").write_text("def hello():\n    return 'v2'\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "feat(#38): impl v1")
+        checks_path = write_json("checks.json", {"status": "PASS", "results": []})
+        ipkt_path = work / "impl-packet.json"
+        invoke_cli(
+            "packet", "--repo-root", repo, "--issue", "38", "--base", "main",
+            "--kind", "implementation", "--criteria", "AC1", "--checks", checks_path, "--out", ipkt_path,
+        )
+        ipkt = json.loads(ipkt_path.read_text(encoding="utf-8"))
+
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "implement",
+            "--evidence", write_json("ev-impl.json", {
+                "eligibility_rechecked": True,
+                "branch": "feat/issue-13",
+                "candidate_digest": ipkt["candidate_digest"],
+                "verification": {"status": "PASS", "candidate_digest": ipkt["candidate_digest"]},
+            }),
+        )
+
+        # Resume retains designer & author identities; Stage 5 must enforce them without re-passing CLI identity flags
+        resumed = json.loads(invoke_cli("run", "resume", "--state", state_path).stdout)
+        self.assertEqual(resumed["identities"]["designer_context"], "ctx-designer-1")
+        self.assertEqual(resumed["identities"]["author_context"], "ctx-author-1")
+
+        # 3. Identical negative fixtures at Stage 5 across both CLI paths
+        same_des_impl = write_json("impl-same-des.json", _wf_result(
+            kind="implementation", reviewer_id="rev-2", reviewer_context="ctx-designer-1",
+            base_sha=ipkt["base_sha"], cand=ipkt["candidate_digest"], pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+        ))
+        self_impl = write_json("impl-self.json", _wf_result(
+            kind="implementation", reviewer_kind="self", reviewer_id="rev-2", reviewer_context="ctx-rev-2",
+            base_sha=ipkt["base_sha"], cand=ipkt["candidate_digest"], pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+        ))
+        open_major_approved = write_json("impl-open-major.json", _wf_result(
+            kind="implementation", disp="approved", reviewer_id="rev-2", reviewer_context="ctx-rev-2",
+            base_sha=ipkt["base_sha"], cand=ipkt["candidate_digest"], pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+            findings=[_wf_finding(status="open")],
+        ))
+        blank_res_binding = write_json("impl-blank-res.json", _wf_result(
+            kind="implementation", reviewer_id="rev-2", reviewer_context="ctx-rev-2",
+            base_sha=ipkt["base_sha"], cand="  ", pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+        ))
+        blank_pkt_obj = dict(ipkt, checks_digest="   ")
+        blank_pkt_path = write_json("impl-blank-pkt.json", blank_pkt_obj)
+        absent_pkt_obj = {k: v for k, v in ipkt.items() if k not in ("candidate_digest", "packet_digest", "checks_digest")}
+        absent_pkt_path = write_json("impl-absent-pkt.json", absent_pkt_obj)
+        absent_res_obj = _wf_result(
+            kind="implementation", reviewer_id="rev-2", reviewer_context="ctx-rev-2",
+            base_sha=ipkt["base_sha"], cand=ipkt["candidate_digest"], pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+        )
+        for key in ("candidate_digest", "packet_digest", "checks_digest"):
+            absent_res_obj["binding"].pop(key)
+        absent_res_path = write_json("impl-absent-res.json", absent_res_obj)
+        fresh_ok_impl = write_json("impl-ok.json", _wf_result(
+            kind="implementation", reviewer_id="rev-impl", reviewer_context="ctx-rev-impl",
+            base_sha=ipkt["base_sha"], cand=ipkt["candidate_digest"], pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+        ))
+
+        negative_pairs = [
+            (same_des_impl, ipkt_path, "reviewer_context_same_as_designer"),
+            (self_impl, ipkt_path, "self_review_not_independent"),
+            (open_major_approved, ipkt_path, "invalid_review_result"),
+            (blank_res_binding, ipkt_path, "invalid_review_result"),
+            (fresh_ok_impl, blank_pkt_path, "invalid_review_packet"),
+            (absent_res_path, absent_pkt_path, "invalid_review_result"),
+        ]
+        for res_p, pkt_p, expected_reason in negative_pairs:
+            rv = json.loads(invoke_cli(
+                "review", "validate", "--result", res_p, "--packet", pkt_p,
+                "--designer-id", "designer-1", "--designer-context", "ctx-designer-1",
+                "--author-id", "author-1", "--author-context", "ctx-author-1",
+                code=1,
+            ).stdout)
+            self.assertEqual(rv["reason"], expected_reason)
+            invoke_cli(
+                "run", "advance", "--state", state_path, "--stage", "impl_review",
+                "--result", res_p, "--packet", pkt_p, code=1,
+            )
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "implement")
+
+            # Tampering a rejected result into persisted state fails `run validate` on reload
+            tampered_state = json.loads(state_path.read_text(encoding="utf-8"))
+            tampered_state["stages"]["impl_review"] = {
+                "status": "approved",
+                "reviewer_type": "independent",
+                "packet_digest": json.loads(pkt_p.read_text(encoding="utf-8")).get("packet_digest"),
+                "candidate_digest": ipkt["candidate_digest"],
+                "verdict": "approved",
+                "blocking_findings": 0,
+                "review_result": json.loads(res_p.read_text(encoding="utf-8")),
+                "review_packet": json.loads(pkt_p.read_text(encoding="utf-8")),
+            }
+            tampered_path = write_json("state-tampered.json", tampered_state)
+            t_val = json.loads(invoke_cli("run", "validate", "--state", tampered_path, code=1).stdout)
+            self.assertFalse(t_val["valid"])
+
+        # 4. Orphan --base without --repo-root fails fast on both CLIs; live stale packet rejected on both CLIs
+        invoke_cli("review", "validate", "--result", fresh_ok_impl, "--packet", ipkt_path, "--base", "main", code=1)
+        invoke_cli("run", "advance", "--state", state_path, "--stage", "impl_review", "--result", fresh_ok_impl, "--packet", ipkt_path, "--base", "main", code=1)
+        (repo / "app.py").write_text("def hello():\n    return 'dirty'\n", encoding="utf-8")
+        rv_stale = json.loads(invoke_cli(
+            "review", "validate", "--result", fresh_ok_impl, "--packet", ipkt_path,
+            "--repo-root", repo, "--base", "main", "--checks", checks_path, code=1,
+        ).stdout)
+        self.assertEqual(rv_stale["reason"], "stale_packet")
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "impl_review",
+            "--result", fresh_ok_impl, "--packet", ipkt_path,
+            "--repo-root", repo, "--base", "main", "--checks", checks_path, code=1,
+        )
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "implement")
+        _git(repo, "checkout", "--", "app.py")
+
+        # 5. Clean independent Stage 5 approval on a branched copy of state advances normally on both CLIs
+        clean_state_path = work / "state-clean.json"
+        clean_state_path.write_text(state_path.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertTrue(json.loads(invoke_cli(
+            "review", "validate", "--result", fresh_ok_impl, "--packet", ipkt_path,
+            "--designer-id", "designer-1", "--designer-context", "ctx-designer-1",
+            "--author-id", "author-1", "--author-context", "ctx-author-1",
+            "--repo-root", repo, "--base", "main", "--checks", checks_path,
+        ).stdout)["passed"])
+        invoke_cli(
+            "run", "advance", "--state", clean_state_path, "--stage", "impl_review",
+            "--result", fresh_ok_impl, "--packet", ipkt_path,
+            "--repo-root", repo, "--base", "main", "--checks", checks_path,
+        )
+        self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", clean_state_path).stdout)["valid"])
+
+        # 6. Changes requested -> Stage 6 -> Stage 7 stall/thread parity -> legitimate focused re-review
+        cr_impl = write_json("impl-cr.json", _wf_result(
+            kind="implementation", disp="changes_requested", reviewer_id="rev-impl", reviewer_context="ctx-rev-impl",
+            base_sha=ipkt["base_sha"], cand=ipkt["candidate_digest"], pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+            thread_id="thread-38", findings=[_wf_finding(status="open")],
+        ))
+        rv_cr = json.loads(invoke_cli(
+            "review", "validate", "--result", cr_impl, "--packet", ipkt_path,
+            "--designer-id", "designer-1", "--designer-context", "ctx-designer-1",
+            "--author-id", "author-1", "--author-context", "ctx-author-1", code=1,
+        ).stdout)
+        self.assertEqual(rv_cr["status"], "CHANGES_REQUESTED")
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "impl_review",
+            "--result", cr_impl, "--packet", ipkt_path,
+        )
+        self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
+        # Stage 8 blocked while impl_review is changes_requested
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "pr_ci_merge",
+            "--evidence", write_json("ev-pr-early.json", {"pr_number": 38, "head_sha": "h1", "ci_status": "PASS", "ci_head_sha": "h1", "merged": True}),
+            code=1,
+        )
+
+        # Commit fix and generate real re-review packet
+        (repo / "app.py").write_text("def hello():\n    return 'v3'\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "fix(#38): resolve F1")
+        head_sha = _git(repo, "rev-parse", "HEAD")
+        repkt_path = work / "rereview-packet.json"
+        invoke_cli(
+            "packet", "--repo-root", repo, "--issue", "38", "--base", "main",
+            "--kind", "re-review", "--criteria", "AC1", "--checks", checks_path, "--out", repkt_path,
+        )
+        repkt = json.loads(repkt_path.read_text(encoding="utf-8"))
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "fix_reverify",
+            "--evidence", write_json("ev-fix.json", {
+                "addressed_findings": ["F1"],
+                "candidate_digest": repkt["candidate_digest"],
+                "verification": {"status": "PASS", "candidate_digest": repkt["candidate_digest"]},
+            }),
+        )
+
+        # Repeated unresolved major finding rejected identically (ESCALATE_STALLED_FINDING)
+        stalled_re = write_json("rereview-stalled.json", _wf_result(
+            kind="re-review", disp="changes_requested", reviewer_id="rev-impl", reviewer_context="ctx-rev-impl",
+            base_sha=repkt["base_sha"], cand=repkt["candidate_digest"], pkt=repkt["packet_digest"], chk=repkt["checks_digest"],
+            thread_id="thread-38", findings=[_wf_finding(status="open")],
+        ))
+        rv_stalled = json.loads(invoke_cli(
+            "review", "validate", "--result", stalled_re, "--packet", repkt_path,
+            "--prior", cr_impl, "--thread-id", "thread-38", code=1,
+        ).stdout)
+        self.assertEqual(rv_stalled["status"], "ESCALATE_STALLED_FINDING")
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "re_review",
+            "--result", stalled_re, "--packet", repkt_path, code=1,
+        )
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "fix_reverify")
+
+        # Wrong thread_id rejected identically
+        wrong_tid_re = write_json("rereview-wrong-tid.json", _wf_result(
+            kind="re-review", disp="approved", reviewer_id="rev-impl", reviewer_context="ctx-rev-impl",
+            base_sha=repkt["base_sha"], cand=repkt["candidate_digest"], pkt=repkt["packet_digest"], chk=repkt["checks_digest"],
+            thread_id="wrong-thread", findings=[_wf_finding(status="resolved")],
+        ))
+        rv_wtid = json.loads(invoke_cli(
+            "review", "validate", "--result", wrong_tid_re, "--packet", repkt_path,
+            "--prior", cr_impl, "--thread-id", "thread-38", code=1,
+        ).stdout)
+        self.assertEqual(rv_wtid["reason"], "thread_id_mismatch")
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "re_review",
+            "--result", wrong_tid_re, "--packet", repkt_path, code=1,
+        )
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "fix_reverify")
+
+        # Legitimate focused re-review by same Stage 5 reviewer with preserved thread_id succeeds on both CLIs
+        ok_re = write_json("rereview-ok.json", _wf_result(
+            kind="re-review", disp="approved", reviewer_id="rev-impl", reviewer_context="ctx-rev-impl",
+            base_sha=repkt["base_sha"], cand=repkt["candidate_digest"], pkt=repkt["packet_digest"], chk=repkt["checks_digest"],
+            thread_id="thread-38", findings=[_wf_finding(status="resolved")],
+        ))
+        self.assertTrue(json.loads(invoke_cli(
+            "review", "validate", "--result", ok_re, "--packet", repkt_path,
+            "--prior", cr_impl, "--thread-id", "thread-38",
+            "--designer-id", "designer-1", "--designer-context", "ctx-designer-1",
+            "--author-id", "author-1", "--author-context", "ctx-author-1",
+            "--repo-root", repo, "--base", "main", "--checks", checks_path,
+        ).stdout)["passed"])
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "re_review",
+            "--result", ok_re, "--packet", repkt_path,
+            "--repo-root", repo, "--base", "main", "--checks", checks_path,
+        )
+        self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
+
+        # Stage 8 now advances cleanly
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "pr_ci_merge",
+            "--evidence", write_json("ev-pr.json", {
+                "pr_number": 38,
+                "head_sha": head_sha,
+                "ci_required": True,
+                "ci_status": "PASS",
+                "ci_head_sha": head_sha,
+                "merged": True,
+            }),
+        )
+        self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])

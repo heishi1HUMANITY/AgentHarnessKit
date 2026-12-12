@@ -211,6 +211,15 @@ def _write_state(path, state):
     p.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _merge_cli_evidence_field(evidence, key, value, label, aliases=()):
+    if value is None:
+        return
+    for candidate_key in (key, *aliases):
+        if candidate_key in evidence and evidence[candidate_key] is not None and evidence[candidate_key] != value:
+            raise ValueError(f"Conflicting {label} between --evidence and CLI flag.")
+    evidence[key] = value
+
+
 def cmd_run(args):
     if args.run_action == "init":
         state = init_run(
@@ -219,13 +228,59 @@ def cmd_run(args):
             authorization=args.authorization,
             delivery_mode=args.delivery_mode,
             run_id=args.run_id,
+            designer_id=args.designer_id,
+            designer_context=args.designer_context,
+            author_id=args.author_id,
+            author_context=args.author_context,
         )
         _write_state(args.state, state)
         print(json.dumps(state, indent=2, ensure_ascii=False))
         return 0
     if args.run_action == "advance":
+        if args.repo_root is None and (args.base is not None or args.plan is not None or args.checks is not None):
+            raise ValueError("--base, --plan, and --checks require --repo-root for live packet freshness verification.")
         state = _read_state(args.state)
         evidence = json.loads(Path(args.evidence).read_text(encoding="utf-8")) if args.evidence else {}
+        if not isinstance(evidence, dict):
+            raise ValueError("Evidence JSON must be an object.")
+        if args.result is not None:
+            result_obj = json.loads(Path(args.result).read_text(encoding="utf-8"))
+            if not isinstance(result_obj, dict):
+                raise ValueError("--result JSON must be an object.")
+            _merge_cli_evidence_field(evidence, "review_result", result_obj, "review_result", aliases=("result",))
+        if args.packet is not None:
+            packet_obj = json.loads(Path(args.packet).read_text(encoding="utf-8"))
+            if not isinstance(packet_obj, dict):
+                raise ValueError("--packet JSON must be an object.")
+            _merge_cli_evidence_field(evidence, "review_packet", packet_obj, "review_packet", aliases=("packet",))
+        if args.prior:
+            cli_priors = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.prior]
+            existing_priors = evidence.get("prior_results")
+            if existing_priors is not None and not isinstance(existing_priors, list):
+                raise ValueError("Evidence prior_results must be a list.")
+            evidence["prior_results"] = list(existing_priors or []) + cli_priors
+        _merge_cli_evidence_field(evidence, "author_id", args.author_id, "author_id")
+        _merge_cli_evidence_field(evidence, "author_context", args.author_context, "author_context")
+        _merge_cli_evidence_field(evidence, "designer_id", args.designer_id, "designer_id")
+        _merge_cli_evidence_field(evidence, "designer_context", args.designer_context, "designer_context")
+        _merge_cli_evidence_field(
+            evidence,
+            "expected_thread_id",
+            args.thread_id,
+            "thread_id",
+            aliases=("thread_id",),
+        )
+        if args.repo_root is not None:
+            _merge_cli_evidence_field(evidence, "repo_root", str(args.repo_root), "repo_root")
+        if args.base is not None:
+            _merge_cli_evidence_field(evidence, "base_ref", args.base, "base_ref")
+        if args.plan is not None:
+            plan_text = Path(args.plan).read_text(encoding="utf-8")
+            _merge_cli_evidence_field(evidence, "plan_text", plan_text, "plan_text")
+        if args.checks is not None:
+            checks_obj = json.loads(Path(args.checks).read_text(encoding="utf-8"))
+            _merge_cli_evidence_field(evidence, "checks", checks_obj, "checks")
+
         updated = advance_stage(state, args.stage, evidence=evidence)
         _write_state(args.state, updated)
         print(json.dumps(updated, indent=2, ensure_ascii=False))
@@ -334,9 +389,13 @@ def cmd_board(args):
 
 def cmd_review(args):
     if args.review_action == "validate":
+        if args.repo_root is None and (args.base is not None or args.plan is not None or args.checks is not None):
+            raise ValueError("--base, --plan, and --checks require --repo-root for live packet freshness verification.")
         result = json.loads(Path(args.result).read_text(encoding="utf-8"))
         packet = json.loads(Path(args.packet).read_text(encoding="utf-8"))
         priors = [json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.prior or [])]
+        plan_text = Path(args.plan).read_text(encoding="utf-8") if args.plan else None
+        checks = json.loads(Path(args.checks).read_text(encoding="utf-8")) if args.checks else None
         res = evaluate_review_gate(
             result,
             packet,
@@ -346,6 +405,10 @@ def cmd_review(args):
             designer_context=args.designer_context,
             prior_results=priors,
             expected_thread_id=args.thread_id,
+            repo_root=args.repo_root,
+            base_ref=args.base,
+            plan_text=plan_text,
+            checks=checks,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res["passed"] else (2 if res["status"] == "STOPPED" else 1)
@@ -441,11 +504,27 @@ def build_parser():
     p_init.add_argument("--authorization", choices=AUTHORIZATIONS, default="implement")
     p_init.add_argument("--delivery-mode", choices=("single", "wave"), default="single")
     p_init.add_argument("--run-id")
+    p_init.add_argument("--designer-id")
+    p_init.add_argument("--designer-context")
+    p_init.add_argument("--author-id")
+    p_init.add_argument("--author-context")
 
     p_adv = run_sub.add_parser("advance")
     p_adv.add_argument("--state", type=Path, required=True)
     p_adv.add_argument("--stage", choices=STAGES, required=True)
     p_adv.add_argument("--evidence", type=Path)
+    p_adv.add_argument("--result", type=Path)
+    p_adv.add_argument("--packet", type=Path)
+    p_adv.add_argument("--author-id")
+    p_adv.add_argument("--author-context")
+    p_adv.add_argument("--designer-id")
+    p_adv.add_argument("--designer-context")
+    p_adv.add_argument("--thread-id")
+    p_adv.add_argument("--prior", type=Path, action="append", default=[])
+    p_adv.add_argument("--repo-root", type=Path, default=None)
+    p_adv.add_argument("--base", default=None)
+    p_adv.add_argument("--plan", type=Path, default=None)
+    p_adv.add_argument("--checks", type=Path, default=None)
 
     p_res = run_sub.add_parser("resume")
     p_res.add_argument("--state", type=Path, required=True)
@@ -498,6 +577,10 @@ def build_parser():
     p_rv.add_argument("--designer-context")
     p_rv.add_argument("--thread-id")
     p_rv.add_argument("--prior", type=Path, action="append", default=[])
+    p_rv.add_argument("--repo-root", type=Path, default=None)
+    p_rv.add_argument("--base", default=None)
+    p_rv.add_argument("--plan", type=Path, default=None)
+    p_rv.add_argument("--checks", type=Path, default=None)
 
     p_rver = rev_sub.add_parser("verify")
     p_rver.add_argument("--mode", choices=("affected", "full"), default="full")

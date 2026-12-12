@@ -32,6 +32,16 @@
       "minItems": 1,
       "items": {"type": "integer", "minimum": 1}
     },
+    "identities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "designer_id": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"},
+        "designer_context": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"},
+        "author_id": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"},
+        "author_context": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"}
+      }
+    },
     "current_stage": {
       "type": "string",
       "enum": [

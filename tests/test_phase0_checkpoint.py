@@ -21,7 +21,7 @@ from tools.delivery import (
 from tools.review_gate import evaluate_review_gate
 from tools.review_packet import generate_review_packet, verify_packet_freshness
 from tools.triage import evaluate_unlocks_after_close
-from tools.workflow import advance_stage, init_run, resume_run
+from tools.workflow import advance_stage, init_run, resume_run, validate_run_state
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -92,6 +92,26 @@ class Phase0CheckpointTests(unittest.TestCase):
         unlocks = evaluate_unlocks_after_close(snap, 19)
         self.assertEqual(unlocks["newly_unlocked"], [2, 6, 8])
 
+    def _design_pair(self, base_sha, plan_digest):
+        pkt = {
+            "version": 1,
+            "kind": "design",
+            "base_sha": base_sha,
+            "plan_sha256": plan_digest,
+            "packet_digest": f"dpkt-{plan_digest[:12]}",
+            "implementer_verdict_excluded": True,
+        }
+        res = {
+            "version": 1,
+            "review_kind": "design",
+            "disposition": "approved",
+            "reviewer": {"id": "rev-design", "kind": "independent_agent", "context_id": "ctx-design-rev", "read_only": True, "capabilities": ["review"]},
+            "binding": {"base_sha": base_sha, "plan_digest": plan_digest, "packet_digest": pkt["packet_digest"]},
+            "findings": [],
+            "read_only_verified": True,
+        }
+        return {"review_result": res, "review_packet": pkt}
+
     def test_end_to_end_delivery_with_fix_loop_recovery_and_auth_stops(self):
         work = self._make_repo()
         base_sha = _git(work, "rev-parse", "HEAD")
@@ -101,29 +121,40 @@ class Phase0CheckpointTests(unittest.TestCase):
         advance_stage(st_reg, "select", {"eligible": True})
         self.assertEqual(st_reg["stop_reason"], "register_only_complete")
 
-        st_plan = init_run([19], mode="plan_only", authorization="plan_only")
+        st_plan = init_run([19], mode="plan_only", authorization="plan_only", designer_id="designer-1", designer_context="ctx-1")
         advance_stage(st_plan, "select", {"eligible": True})
         advance_stage(st_plan, "preflight", {"base_sha": base_sha, "acceptance_criteria": ["AC1"], "baseline_checks": {"status": "PASS"}, "verification_plan": "unittest"})
-        advance_stage(st_plan, "design_review", {"reviewer_type": "independent", "plan_digest": st_plan["stages"]["preflight"]["plan_digest"], "verdict": "approved"})
+        advance_stage(st_plan, "design_review", self._design_pair(base_sha, st_plan["stages"]["preflight"]["plan_digest"]))
         self.assertEqual(st_plan["stop_reason"], "plan_only_complete")
 
-        st_impl_auth = init_run([19], mode="named", authorization="implement")
+        st_impl_auth = init_run([19], mode="named", authorization="implement", designer_id="designer-1", designer_context="ctx-1", author_id="author-1", author_context="ctx-1")
         advance_stage(st_impl_auth, "select", {"eligible": True})
         advance_stage(st_impl_auth, "preflight", {"base_sha": base_sha, "acceptance_criteria": ["AC1"], "baseline_checks": {"status": "PASS"}, "verification_plan": "unittest"})
-        advance_stage(st_impl_auth, "design_review", {"reviewer_type": "independent", "plan_digest": st_impl_auth["stages"]["preflight"]["plan_digest"], "verdict": "approved"})
+        advance_stage(st_impl_auth, "design_review", self._design_pair(base_sha, st_impl_auth["stages"]["preflight"]["plan_digest"]))
         advance_stage(st_impl_auth, "implement", {"eligibility_rechecked": True, "branch": "feat/issue-19-auth", "candidate_digest": "c1", "verification": {"status": "PASS", "candidate_digest": "c1"}})
-        advance_stage(st_impl_auth, "impl_review", {"reviewer_type": "independent", "author_context": "a1", "reviewer_context": "r2", "implementer_verdict_excluded": True, "candidate_digest": "c1", "packet_digest": "p1", "verdict": "approved"})
+        auth_pkt = {"version": 1, "kind": "implementation", "base_sha": base_sha, "candidate_digest": "c1", "packet_digest": "p1", "checks_digest": "chk1", "implementer_verdict_excluded": True}
+        auth_res = {
+            "version": 1,
+            "review_kind": "implementation",
+            "disposition": "approved",
+            "reviewer": {"id": "rev-2", "kind": "independent_agent", "context_id": "ctx-2", "read_only": True, "capabilities": ["review"]},
+            "binding": {"base_sha": base_sha, "candidate_digest": "c1", "packet_digest": "p1", "checks_digest": "chk1"},
+            "findings": [],
+            "read_only_verified": True,
+        }
+        advance_stage(st_impl_auth, "impl_review", {"review_result": auth_res, "review_packet": auth_pkt})
         advance_stage(st_impl_auth, "pr_ci_merge", {"pr_number": 99, "head_sha": "h99", "ci_status": "PASS", "ci_head_sha": "h99", "merged": False})
         self.assertEqual(st_impl_auth["stop_reason"], "awaiting_merge_authority")
+        self.assertTrue(validate_run_state(st_impl_auth)["valid"])
 
         # Full authorized run with reviewer_unavailable recovery, fix loop, dirty file preserve, and merge
-        st = init_run([19], mode="named", authorization="merge", run_id="cp-run-1")
+        st = init_run([19], mode="named", authorization="merge", run_id="cp-run-1", designer_id="designer-1", designer_context="ctx-1", author_id="author-1", author_context="ctx-1")
         advance_stage(st, "select", {"eligible": True})
         advance_stage(st, "preflight", {"base_sha": base_sha, "acceptance_criteria": ["AC1"], "baseline_checks": {"status": "PASS"}, "verification_plan": "unittest"})
         plan_digest = st["stages"]["preflight"]["plan_digest"]
         advance_stage(st, "design_review", {"reviewer_status": "unavailable"})
         self.assertEqual(st["stop_reason"], "reviewer_unavailable")
-        advance_stage(st, "design_review", {"reviewer_type": "independent", "plan_digest": plan_digest, "verdict": "approved"})
+        advance_stage(st, "design_review", self._design_pair(base_sha, plan_digest))
 
         # Unrelated dirty file preserved across branch, stage, and cleanup
         (work / "dirty_user_note.txt").write_text("keep me\n", encoding="utf-8")
@@ -154,18 +185,10 @@ class Phase0CheckpointTests(unittest.TestCase):
             "binding": {"base_sha": pkt_v1["base_sha"], "candidate_digest": pkt_v1["candidate_digest"], "packet_digest": pkt_v1["packet_digest"], "checks_digest": pkt_v1["checks_digest"]},
             "findings": [{"id": "F1", "fingerprint": "fp-1", "severity": "major", "path": "impl.py", "evidence": "VAL=1", "trigger": "check", "required_action": "set VAL=2", "status": "open"}],
             "read_only_verified": True,
+            "thread_id": "cp-thread-19",
         }
         self.assertFalse(evaluate_review_gate(rev_v1, pkt_v1, author_id="author-1", author_context="ctx-1")["passed"])
-        advance_stage(st, "impl_review", {
-            "reviewer_type": "independent",
-            "author_context": "ctx-1",
-            "reviewer_context": "ctx-2",
-            "implementer_verdict_excluded": True,
-            "candidate_digest": pkt_v1["candidate_digest"],
-            "packet_digest": pkt_v1["packet_digest"],
-            "verdict": "changes_requested",
-            "blocking_findings": 1,
-        })
+        advance_stage(st, "impl_review", {"review_result": rev_v1, "review_packet": pkt_v1})
 
         (work / "impl.py").write_text("VAL = 2\n", encoding="utf-8")
         stage_intended_paths(work, ["impl.py"])
@@ -182,6 +205,7 @@ class Phase0CheckpointTests(unittest.TestCase):
             "binding": {"base_sha": pkt_v1["base_sha"], "candidate_digest": pkt_v1["candidate_digest"], "packet_digest": pkt_v1["packet_digest"], "checks_digest": pkt_v1["checks_digest"]},
             "findings": [],
             "read_only_verified": True,
+            "thread_id": "cp-thread-19",
         }
         self.assertEqual(evaluate_review_gate(stale_rev, pkt_v2)["reason"], "stale_candidate_digest")
         advance_stage(st, "fix_reverify", {
@@ -197,15 +221,10 @@ class Phase0CheckpointTests(unittest.TestCase):
             "binding": {"base_sha": pkt_v2["base_sha"], "candidate_digest": pkt_v2["candidate_digest"], "packet_digest": pkt_v2["packet_digest"], "checks_digest": pkt_v2["checks_digest"]},
             "findings": [{"id": "F1", "fingerprint": "fp-1", "severity": "major", "path": "impl.py", "evidence": "VAL=2", "trigger": "check", "required_action": "set VAL=2", "status": "resolved"}],
             "read_only_verified": True,
+            "thread_id": "cp-thread-19",
         }
         self.assertTrue(evaluate_review_gate(rev_v2, pkt_v2, prior_results=[rev_v1])["passed"])
-        advance_stage(st, "re_review", {
-            "reviewer_type": "independent",
-            "candidate_digest": pkt_v2["candidate_digest"],
-            "packet_digest": pkt_v2["packet_digest"],
-            "verdict": "approved",
-            "blocking_findings": 0,
-        })
+        advance_stage(st, "re_review", {"review_result": rev_v2, "review_packet": pkt_v2})
 
         # PR, CI failure -> Stage 6/7 loop, then CI pass -> merge authority check -> Stage 8/9 completion
         head_sha = _git(work, "rev-parse", "HEAD")
@@ -227,7 +246,7 @@ class Phase0CheckpointTests(unittest.TestCase):
         # Workflow state handles CI failure -> fix_reverify -> re_review -> pr_ci_merge -> reconcile_close
         advance_stage(st, "pr_ci_merge", {"pr_number": pr["number"], "head_sha": head_sha, "ci_fix_required": True, "ci_status": "FAIL"})
         advance_stage(st, "fix_reverify", {"addressed_findings": ["CI fix"], "candidate_digest": pkt_v2["candidate_digest"], "verification": {"status": "PASS", "candidate_digest": pkt_v2["candidate_digest"]}})
-        advance_stage(st, "re_review", {"reviewer_type": "independent", "candidate_digest": pkt_v2["candidate_digest"], "packet_digest": pkt_v2["packet_digest"], "verdict": "approved", "blocking_findings": 0})
+        advance_stage(st, "re_review", {"review_result": rev_v2, "review_packet": pkt_v2})
 
         ci_pass = wait_for_required_ci(lambda _p, _a: {"head_sha": head_sha, "checks": [{"name": "u", "status": "PASS"}]}, pr["number"], head_sha)
         self.assertEqual(
@@ -262,3 +281,4 @@ class Phase0CheckpointTests(unittest.TestCase):
         })
         self.assertEqual(st["current_stage"], "completed")
         self.assertEqual(st["status"], "completed")
+        self.assertTrue(validate_run_state(st)["valid"])
