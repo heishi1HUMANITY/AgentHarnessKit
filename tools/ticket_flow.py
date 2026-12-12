@@ -26,6 +26,11 @@ from tools.board import (  # noqa: E402
     reconcile_aborted_work,
     sync_board_status,
 )
+from tools.delivery import (  # noqa: E402
+    check_git_preflight,
+    render_pr_body,
+    safe_post_merge_cleanup,
+)
 from tools.review_gate import (  # noqa: E402
     evaluate_review_gate,
     run_verification_loop,
@@ -362,6 +367,36 @@ def cmd_review(args):
     raise ValueError(f"Unknown review action: {args.review_action}")
 
 
+def cmd_deliver(args):
+    if args.deliver_action == "preflight":
+        res = check_git_preflight(args.repo_root, base_ref=args.base, remote=args.remote)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.deliver_action == "pr-body":
+        checks = json.loads(Path(args.checks).read_text(encoding="utf-8")) if args.checks else {"status": "MISSING"}
+        body = render_pr_body(
+            issue_ids=args.issue,
+            acceptance_evidence=args.criteria,
+            check_results=checks,
+            review_disposition=args.disposition,
+            gaps=args.gap,
+        )
+        print(body)
+        return 0
+    if args.deliver_action == "cleanup":
+        res = safe_post_merge_cleanup(
+            repo_root=args.repo_root,
+            base_ref=args.base,
+            branch=args.branch,
+            owned_branches=args.owned or [],
+            remote=args.remote,
+            apply=args.apply,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    raise ValueError(f"Unknown deliver action: {args.deliver_action}")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -471,6 +506,28 @@ def build_parser():
     p_rver.add_argument("--base", default="main")
     p_rver.add_argument("--out", type=Path)
 
+    p_del = sub.add_parser("deliver", help="Git preflight, PR body rendering, and safe post-merge cleanup")
+    del_sub = p_del.add_subparsers(dest="deliver_action", required=True)
+    p_dp = del_sub.add_parser("preflight")
+    p_dp.add_argument("--repo-root", type=Path, default=Path.cwd())
+    p_dp.add_argument("--base", default="main")
+    p_dp.add_argument("--remote", default="origin")
+
+    p_dpr = del_sub.add_parser("pr-body")
+    p_dpr.add_argument("--issue", type=int, action="append", required=True)
+    p_dpr.add_argument("--criteria", action="append", required=True)
+    p_dpr.add_argument("--checks", type=Path)
+    p_dpr.add_argument("--disposition", default="approved")
+    p_dpr.add_argument("--gap", action="append", default=[])
+
+    p_dc = del_sub.add_parser("cleanup")
+    p_dc.add_argument("--repo-root", type=Path, default=Path.cwd())
+    p_dc.add_argument("--base", default="main")
+    p_dc.add_argument("--branch", required=True)
+    p_dc.add_argument("--owned", action="append", default=[])
+    p_dc.add_argument("--remote", default="origin")
+    p_dc.add_argument("--apply", action="store_true")
+
     return parser
 
 
@@ -493,6 +550,8 @@ def main(argv=None):
         return cmd_board(args)
     if args.command == "review":
         return cmd_review(args)
+    if args.command == "deliver":
+        return cmd_deliver(args)
     parser.error(f"Unknown command: {args.command}")
     return 1
 
