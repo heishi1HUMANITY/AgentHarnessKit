@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -684,3 +686,362 @@ class ReviewGateTests(unittest.TestCase):
         self.assertEqual(cli_bound["head_sha"], head_exact)
         self.assertEqual(cli_bound["head_binding"]["mode"], "working_tree_to_commit")
         invoke_cli("review", "bind-head", "--approval", wt_approval_path, "--repo-root", root, "--head", head_modified, code=1)
+
+    def test_verification_loop_unittest_counts_skips_setup_errors_missing_tool_build_only_and_cli(self):
+        root = Path(mkdtemp(prefix="kit-revver-"))
+        self.addCleanup(_rmtree_readonly, root)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(root), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(root), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(root), capture_output=True, check=True)
+        (root / "tests").mkdir()
+        (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "README.md").write_text("demo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(root), capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), capture_output=True, check=True)
+
+        # 1. Empty test discovery (full mode) -> FAIL / zero_tests_discovered
+        empty_full = run_verification_loop(root, mode="full", base_ref="main")
+        self.assertEqual(empty_full["status"], "FAIL")
+        self.assertEqual(empty_full["reason"], "zero_tests_discovered")
+        self.assertEqual(empty_full["reporter"], "python_unittest")
+        self.assertEqual(empty_full["tests_discovered"], 0)
+        self.assertEqual(empty_full["tests_executed"], 0)
+
+        # Empty affected module -> FAIL / zero_tests_discovered
+        (root / "tests" / "test_empty.py").write_text("import unittest\n", encoding="utf-8")
+        empty_aff = run_verification_loop(root, mode="affected", modules=["tests.test_empty"], base_ref="main")
+        self.assertEqual(empty_aff["status"], "FAIL")
+        self.assertEqual(empty_aff["reason"], "zero_tests_discovered")
+        self.assertEqual(empty_aff["tests_discovered"], 0)
+        self.assertEqual(empty_aff["tests_executed"], 0)
+
+        # 2. Passing suite (plus stream separation with stdout lacking trailing newline)
+        (root / "tests" / "test_pass.py").write_text(
+            "import sys, unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        sys.stdout.write('stdout-without-newline')\n"
+            "        sys.stdout.flush()\n"
+            "        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        ok_aff = run_verification_loop(root, mode="affected", modules=["tests.test_pass"], base_ref="main")
+        self.assertEqual(ok_aff["status"], "PASS")
+        self.assertIsNone(ok_aff["reason"])
+        self.assertEqual(ok_aff["reporter"], "python_unittest")
+        self.assertEqual(ok_aff["tests_discovered"], 1)
+        self.assertEqual(ok_aff["tests_executed"], 1)
+        self.assertEqual(ok_aff["tests_skipped"], 0)
+        self.assertEqual(ok_aff["tests_failed"], 0)
+        self.assertEqual(ok_aff["tests_errored"], 0)
+        self.assertFalse(ok_aff["partial_skips"])
+
+        # 3. All-skipped via @unittest.skip, runtime self.skipTest, and setUpClass SkipTest
+        (root / "tests" / "test_skip_dec.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    @unittest.skip('always skipped')\n    def test_s(self): pass\n",
+            encoding="utf-8",
+        )
+        (root / "tests" / "test_skip_rt.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_s(self): self.skipTest('runtime skip')\n",
+            encoding="utf-8",
+        )
+        (root / "tests" / "test_skip_cls.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('class skip')\n"
+            "    def test_s(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        for mod in ("tests.test_skip_dec", "tests.test_skip_rt", "tests.test_skip_cls"):
+            for sp in ("forbid", "allow_partial"):
+                res = run_verification_loop(root, mode="affected", modules=[mod], base_ref="main", skip_policy=sp)
+                self.assertEqual(res["status"], "FAIL", (mod, sp, res))
+                self.assertEqual(res["reason"], "all_tests_skipped", (mod, sp, res))
+                self.assertEqual(res["tests_discovered"], 1, (mod, sp, res))
+                self.assertEqual(res["tests_executed"], 0, (mod, sp, res))
+                self.assertEqual(res["tests_skipped"], 1, (mod, sp, res))
+                self.assertFalse(res["partial_skips"], (mod, sp, res))
+
+        # CLI also rejects all-skipped with exit 1 even under --skip-policy allow_partial
+        cli_skip = json.loads(
+            invoke_cli(
+                "review", "verify", "--mode", "affected", "--module", "tests.test_skip_dec",
+                "--repo-root", root, "--base", "main", "--skip-policy", "allow_partial", code=1,
+            ).stdout
+        )
+        self.assertEqual(cli_skip["reason"], "all_tests_skipped")
+
+        # 4. setUpClass error -> FAIL / test_failures (NEVER zero_tests_discovered)
+        (root / "tests" / "test_setup_err.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    @classmethod\n    def setUpClass(cls): raise RuntimeError('setup boom')\n"
+            "    def test_never(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        setup_err = run_verification_loop(root, mode="affected", modules=["tests.test_setup_err"], base_ref="main")
+        self.assertEqual(setup_err["status"], "FAIL")
+        self.assertEqual(setup_err["reason"], "test_failures")
+        self.assertEqual(setup_err["tests_errored"], 1)
+        self.assertEqual(setup_err["tests_discovered"], 1)
+        self.assertEqual(setup_err["tests_executed"], 1)
+
+        # 5. Partial skips: forbid fails, allow_partial passes (API and CLI)
+        (root / "tests" / "test_partial.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_ok(self): self.assertEqual(2, 2)\n"
+            "    @unittest.skip('optional')\n    def test_sk(self): pass\n",
+            encoding="utf-8",
+        )
+        p_forbid = run_verification_loop(root, mode="affected", modules=["tests.test_partial"], base_ref="main", skip_policy="forbid")
+        self.assertEqual(p_forbid["status"], "FAIL")
+        self.assertEqual(p_forbid["reason"], "skipped_tests_forbidden")
+        self.assertTrue(p_forbid["partial_skips"])
+        self.assertEqual(p_forbid["tests_discovered"], 2)
+        self.assertEqual(p_forbid["tests_executed"], 1)
+        self.assertEqual(p_forbid["tests_skipped"], 1)
+
+        p_allow = run_verification_loop(root, mode="affected", modules=["tests.test_partial"], base_ref="main", skip_policy="allow_partial")
+        self.assertEqual(p_allow["status"], "PASS")
+        self.assertIsNone(p_allow["reason"])
+        self.assertTrue(p_allow["partial_skips"])
+        self.assertEqual(p_allow["tests_discovered"], 2)
+        self.assertEqual(p_allow["tests_executed"], 1)
+        self.assertEqual(p_allow["tests_skipped"], 1)
+
+        cli_partial_ok = json.loads(
+            invoke_cli(
+                "review", "verify", "--mode", "affected", "--module", "tests.test_partial",
+                "--repo-root", root, "--base", "main", "--skip-policy", "allow_partial", code=0,
+            ).stdout
+        )
+        self.assertEqual(cli_partial_ok["status"], "PASS")
+        self.assertTrue(cli_partial_ok["partial_skips"])
+
+        # 6. Assertion failure and import error -> FAIL / test_failures
+        (root / "tests" / "test_fail.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self): self.assertEqual(1, 2)\n",
+            encoding="utf-8",
+        )
+        (root / "tests" / "test_err.py").write_text("import nonexistent_module_xyz_123\n", encoding="utf-8")
+        fail_rec = run_verification_loop(root, mode="affected", modules=["tests.test_fail"], base_ref="main")
+        self.assertEqual(fail_rec["status"], "FAIL")
+        self.assertEqual(fail_rec["reason"], "test_failures")
+        self.assertEqual(fail_rec["tests_failed"], 1)
+
+        err_rec = run_verification_loop(root, mode="affected", modules=["tests.test_err"], base_ref="main")
+        self.assertEqual(err_rec["status"], "FAIL")
+        self.assertEqual(err_rec["reason"], "test_failures")
+        self.assertGreaterEqual(err_rec["tests_errored"], 1)
+
+        # 7. Missing tool -> NOT_RUN / missing_tool, CLI exit 2
+        missing_rec = run_verification_loop(
+            root, base_ref="main", command=["nonexistent-review-tool-xyz", "--version"]
+        )
+        self.assertEqual(missing_rec["status"], "NOT_RUN")
+        self.assertEqual(missing_rec["reason"], "missing_tool")
+        self.assertEqual(missing_rec["error"], "FileNotFoundError")
+        self.assertIsNone(missing_rec["exit_code"])
+
+        cli_missing = json.loads(
+            invoke_cli(
+                "review", "verify", "--repo-root", root, "--base", "main",
+                "--command", "nonexistent-review-tool-xyz", code=2,
+            ).stdout
+        )
+        self.assertEqual(cli_missing["status"], "NOT_RUN")
+        self.assertEqual(cli_missing["reason"], "missing_tool")
+
+        # 8. Build-only command (API & CLI) and argument-validation negative cases
+        build_ok = run_verification_loop(
+            root, mode="affected", base_ref="main",
+            command=[sys.executable, "-c", "print('built artifact')"],
+            require_executed_tests=False,
+        )
+        self.assertEqual(build_ok["status"], "PASS")
+        self.assertFalse(build_ok["require_executed_tests"])
+        self.assertIsNone(build_ok["tests_executed"])
+
+        build_fail = run_verification_loop(
+            root, base_ref="main",
+            command=[sys.executable, "-c", "raise SystemExit(2)"],
+            require_executed_tests=False,
+        )
+        self.assertEqual(build_fail["status"], "FAIL")
+        self.assertEqual(build_fail["reason"], "nonzero_exit")
+
+        cli_build = json.loads(
+            invoke_cli(
+                "review", "verify", "--mode", "affected", "--repo-root", root, "--base", "main",
+                "--build-only", "--command", sys.executable, "--command=-c", "--command", "print('compiled')",
+                code=0,
+            ).stdout
+        )
+        self.assertEqual(cli_build["status"], "PASS")
+        self.assertFalse(cli_build["require_executed_tests"])
+
+        with self.assertRaises(ValueError):
+            run_verification_loop(root, base_ref="main", modules=["tests.test_pass"], command=[sys.executable, "-c", "print('x')"])
+        with self.assertRaises(ValueError):
+            run_verification_loop(root, base_ref="main", require_executed_tests=False)
+        invoke_cli(
+            "review", "verify", "--repo-root", root, "--base", "main",
+            "--module", "tests.test_pass", "--command", sys.executable, code=1,
+        )
+        invoke_cli("review", "verify", "--repo-root", root, "--base", "main", "--build-only", code=1)
+
+        # 9. Nonzero exit with passing summary text -> FAIL / nonzero_exit; unknown output on exit 0 -> FAIL / unknown_test_output
+        nonzero_pass_text = run_verification_loop(
+            root,
+            base_ref="main",
+            command=[
+                sys.executable, "-c",
+                "import sys; sys.stderr.write('----------\\nRan 2 tests in 0.001s\\n\\nOK\\n'); raise SystemExit(1)",
+            ],
+        )
+        self.assertEqual(nonzero_pass_text["status"], "FAIL")
+        self.assertEqual(nonzero_pass_text["reason"], "nonzero_exit")
+        self.assertEqual(nonzero_pass_text["tests_executed"], 2)
+
+        unknown_out = run_verification_loop(
+            root,
+            base_ref="main",
+            command=[sys.executable, "-c", "print('all good maybe')"],
+        )
+        self.assertEqual(unknown_out["status"], "FAIL")
+        self.assertEqual(unknown_out["reason"], "unknown_test_output")
+        self.assertIsNone(unknown_out["tests_discovered"])
+        self.assertIsNone(unknown_out["tests_executed"])
+
+        # 10. Real Node via run_verification_loop & CLI when Node >= v20 is available
+        node_bin = shutil.which("node")
+        node_ver = None
+        node_major = None
+        if node_bin:
+            vp = subprocess.run([node_bin, "--version"], capture_output=True, encoding="utf-8", errors="replace", timeout=10)
+            if vp.returncode == 0:
+                node_ver = vp.stdout.strip()
+                m = re.match(r"^v(\d+)\.", node_ver)
+                node_major = int(m.group(1)) if m else None
+        sys.stderr.write(f"[test_review_gate] runtimes: python={platform.python_version()}, node={node_ver or 'unavailable'}\n")
+        if node_bin and node_major is not None and node_major >= 20:
+            (root / "ok.test.mjs").write_text(
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+                "test('ok', () => assert.equal(1, 1));\n",
+                encoding="utf-8",
+            )
+            (root / "zero.test.mjs").write_text(
+                "import { describe } from 'node:test';\ndescribe('empty', () => {});\n",
+                encoding="utf-8",
+            )
+            (root / "skip.test.mjs").write_text(
+                "import test from 'node:test';\ntest('sk', { skip: true }, () => {});\n",
+                encoding="utf-8",
+            )
+            node_ok = run_verification_loop(root, base_ref="main", command=[node_bin, "--test", "ok.test.mjs"])
+            self.assertEqual(node_ok["status"], "PASS")
+            self.assertEqual(node_ok["reporter"], "node_spec")
+            self.assertEqual(node_ok["tests_executed"], 1)
+
+            node_zero = run_verification_loop(root, base_ref="main", command=[node_bin, "--test", "zero.test.mjs"])
+            self.assertEqual(node_zero["status"], "FAIL")
+            self.assertEqual(node_zero["reason"], "zero_tests_discovered")
+
+            node_skip = run_verification_loop(root, base_ref="main", command=[node_bin, "--test", "--test-reporter=tap", "skip.test.mjs"])
+            self.assertEqual(node_skip["status"], "FAIL")
+            self.assertEqual(node_skip["reporter"], "node_tap")
+            self.assertEqual(node_skip["reason"], "all_tests_skipped")
+
+            cli_node_ok = json.loads(
+                invoke_cli(
+                    "review", "verify", "--repo-root", root, "--base", "main",
+                    "--command", node_bin, "--command=--test", "--command", "ok.test.mjs", code=0,
+                ).stdout
+            )
+            self.assertEqual(cli_node_ok["status"], "PASS")
+            self.assertEqual(cli_node_ok["tests_executed"], 1)
+        else:
+            sys.stderr.write("[test_review_gate] explicit gap: Node >= v20 unavailable; skipped live node --test command check.\n")
+
+    def test_validate_delivery_verification_hardened_counts_and_policies(self):
+        pkt = _packet(kind="implementation")
+        gate = evaluate_review_gate(_result(kind="implementation"), pkt)
+        base_verif = {
+            "status": "PASS",
+            "exit_code": 0,
+            "candidate_digest": pkt["candidate_digest"],
+            "head_sha": pkt["head_sha"],
+            "base_sha": pkt["base_sha"],
+            "checks_digest": pkt["checks_digest"],
+            "working_tree_dirty": False,
+        }
+
+        # Legacy receipt omitting counts/policies and valid build-only receipt still pass
+        self.assertTrue(validate_delivery_verification(base_verif, gate, pkt["head_sha"])["valid"])
+        self.assertTrue(
+            validate_delivery_verification(
+                dict(base_verif, require_executed_tests=False, tests_discovered=None, tests_executed=None),
+                gate,
+                pkt["head_sha"],
+            )["valid"]
+        )
+        # Valid partial skips under allow_partial pass
+        self.assertTrue(
+            validate_delivery_verification(
+                dict(
+                    base_verif,
+                    require_executed_tests=True,
+                    skip_policy="allow_partial",
+                    partial_skips=True,
+                    tests_discovered=2,
+                    tests_executed=1,
+                    tests_skipped=1,
+                    tests_failed=0,
+                    tests_errored=0,
+                ),
+                gate,
+                pkt["head_sha"],
+            )["valid"]
+        )
+
+        # Invalid field types (including bool counts) -> invalid_verification_field
+        for bad_override in (
+            {"tests_executed": True},
+            {"tests_discovered": False},
+            {"tests_skipped": True},
+            {"tests_executed": -1},
+            {"tests_discovered": "1"},
+            {"require_executed_tests": "true"},
+            {"skip_policy": "ignore"},
+            {"partial_skips": "yes"},
+        ):
+            res = validate_delivery_verification(dict(base_verif, **bad_override), gate, pkt["head_sha"])
+            self.assertFalse(res["valid"], bad_override)
+            self.assertEqual(res["reason"], "invalid_verification_field", bad_override)
+
+        # Zero discovery, zero executed, missing count on test-bearing receipt, failures, forbidden skips
+        semantic_negatives = [
+            ({"tests_discovered": 0, "tests_executed": 0}, "verification_zero_tests_discovered"),
+            ({"tests_discovered": 1, "tests_executed": 0, "tests_skipped": 1}, "verification_zero_tests_executed"),
+            ({"require_executed_tests": True}, "verification_zero_tests_executed"),
+            ({"require_executed_tests": True, "tests_executed": None}, "verification_zero_tests_executed"),
+            ({"tests_discovered": 1, "tests_executed": 1, "tests_failed": 1}, "verification_not_passing"),
+            ({"tests_discovered": 1, "tests_executed": 1, "tests_errored": 1}, "verification_not_passing"),
+            ({"require_executed_tests": False, "tests_failed": 1}, "verification_not_passing"),
+            (
+                {"require_executed_tests": True, "skip_policy": "forbid", "tests_discovered": 2, "tests_executed": 1, "tests_skipped": 1},
+                "verification_skipped_tests_forbidden",
+            ),
+            (
+                {"tests_discovered": 2, "tests_executed": 1, "tests_skipped": 1},
+                "verification_skipped_tests_forbidden",
+            ),
+            (
+                {"require_executed_tests": True, "skip_policy": "allow_partial", "tests_discovered": 2, "tests_executed": 0, "tests_skipped": 2},
+                "verification_zero_tests_executed",
+            ),
+        ]
+        for bad_override, exp_reason in semantic_negatives:
+            res = validate_delivery_verification(dict(base_verif, **bad_override), gate, pkt["head_sha"])
+            self.assertFalse(res["valid"], (bad_override, res))
+            self.assertEqual(res["reason"], exp_reason, (bad_override, res))

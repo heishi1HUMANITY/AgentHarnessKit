@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -26,6 +27,592 @@ DISPOSITIONS = ("approved", "changes_requested", "insufficient_evidence")
 REVIEWER_KINDS = ("independent_agent", "human", "self")
 SEVERITIES = ("blocker", "major", "minor", "note")
 BLOCKING_SEVERITIES = frozenset({"blocker", "major"})
+SKIP_POLICIES = ("forbid", "allow_partial")
+
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_NODE_SUMMARY_LINE_RE = re.compile(
+    r"^[ \t]*(ℹ\ufe0f?|#)[ \t]+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)[ \t]+(\d+(?:\.\d+)?)[ \t]*$"
+)
+_UNITTEST_SUMMARY_RE = re.compile(
+    r"^-{10,}[ \t]*\nRan (\d+) tests? in [0-9.]+s[ \t]*\n(?:[ \t]*\n)*(OK|FAILED|NO TESTS RAN)(?:[ \t]*\(([^)\n]+)\))?[ \t]*$",
+    re.MULTILINE,
+)
+_UNITTEST_DETAIL_RE = re.compile(
+    r"^[ \t]*(failures|errors|skipped|expected failures|unexpected successes)[ \t]*=[ \t]*(\d+)[ \t]*$"
+)
+_CARGO_RESULT_RE = re.compile(
+    r"^test result:[ \t]*(ok|FAILED)\.[ \t]*(\d+)[ \t]+passed;[ \t]*(\d+)[ \t]+failed;[ \t]*(\d+)[ \t]+ignored;",
+    re.MULTILINE,
+)
+_CARGO_ZERO_RE = re.compile(r"^running 0 tests[ \t]*$", re.MULTILINE)
+_PYTEST_SUMMARY_RE = re.compile(
+    r"^[ \t]*=*[ \t]*(\d+[ \t]+(?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)(?:,[ \t]+\d+[ \t]+(?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?))*)(?:[ \t]+in[ \t]+[0-9.]+s(?:[ \t]+\([^)]+\))?)?[ \t]*=*[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PYTEST_TOKEN_RE = re.compile(
+    r"(\d+)[ \t]+(passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)",
+    re.IGNORECASE,
+)
+_PYTEST_EMPTY_RE = re.compile(
+    r"(?:^collected 0 items\b|\bno tests ran in [0-9.]+s\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_JEST_TESTS_RE = re.compile(
+    r"^[ \t]*Tests:[ \t]*(\d+[ \t]+(?:passed|failed|skipped|pending|todo|total)(?:,[ \t]+\d+[ \t]+(?:passed|failed|skipped|pending|todo|total))*)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_JEST_TOKEN_RE = re.compile(
+    r"(\d+)[ \t]+(passed|failed|skipped|pending|todo|total)",
+    re.IGNORECASE,
+)
+_MOCHA_LINE_RE = re.compile(
+    r"^[ \t]*(\d+)[ \t]+(passing|failing|pending)(?:[ \t]*\([^)]+\))?[ \t]*$",
+    re.IGNORECASE,
+)
+_MAVEN_DETAIL_RE = re.compile(
+    r"Tests run:[ \t]*(\d+),[ \t]*Failures:[ \t]*(\d+),[ \t]*Errors:[ \t]*(\d+),[ \t]*Skipped:[ \t]*(\d+)"
+)
+_MAVEN_SIMPLE_RE = re.compile(r"Tests run:[ \t]*(\d+)")
+_DOTNET_MODERN_RE = re.compile(
+    r"(Passed|Failed)![ \t]*-[ \t]*Failed:[ \t]*(\d+),[ \t]*Passed:[ \t]*(\d+),[ \t]*Skipped:[ \t]*(\d+),[ \t]*Total:[ \t]*(\d+)",
+    re.IGNORECASE,
+)
+_DOTNET_LEGACY_TOTAL_RE = re.compile(r"Total tests:[ \t]*(\d+)", re.IGNORECASE)
+_DOTNET_LEGACY_PASSED_RE = re.compile(r"\bPassed:[ \t]*(\d+)", re.IGNORECASE)
+_DOTNET_LEGACY_FAILED_RE = re.compile(r"\bFailed:[ \t]*(\d+)", re.IGNORECASE)
+_DOTNET_LEGACY_SKIPPED_RE = re.compile(r"\bSkipped:[ \t]*(\d+)", re.IGNORECASE)
+_GO_NO_FILES_RE = re.compile(r"^\?[ \t]+\S+[ \t]+\[no test files\][ \t]*$")
+_GO_NO_TESTS_RE = re.compile(r"^ok[ \t]+\S+[ \t]+(?:[0-9.]+s|\(cached\))[ \t]+\[no tests to run\][ \t]*$")
+_GO_FAIL_RE = re.compile(r"^FAIL[ \t]+\S+[ \t]+(?:[0-9.]+s|\[[^\]]+\])[ \t]*$")
+_GO_OK_RE = re.compile(
+    r"^ok[ \t]+\S+[ \t]+(?:[0-9.]+s|\(cached\))(?:[ \t]+coverage:[ \t]*[0-9.]+%[ \t]+of[ \t]+statements)?[ \t]*$"
+)
+
+
+def _combine_streams(stdout, stderr):
+    out = stdout or ""
+    err = stderr or ""
+    if out and err:
+        return out + "\n" + err
+    return out or err
+
+
+def _normalize_test_output(output):
+    if not output:
+        return ""
+    cleaned = _ANSI_CSI_RE.sub("", output)
+    return cleaned.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _lines_with_offsets(text):
+    items = []
+    pos = 0
+    for raw_line in text.splitlines(keepends=True):
+        pos += len(raw_line)
+        items.append((raw_line.rstrip("\n"), pos))
+    return items
+
+
+def _unrecognized_result():
+    return {"recognized": False, "reporter": None}
+
+
+def _parse_node_summary(lines_offsets):
+    candidate_blocks = []
+    current = []
+
+    def flush():
+        if not current:
+            return
+        prefixes = {p for p, _, _, _ in current}
+        keys = [k for _, k, _, _ in current]
+        if len(prefixes) == 1 and len(keys) == len(set(keys)):
+            fields = {k: (float(v) if k == "duration_ms" else int(v)) for _, k, v, _ in current}
+            if "tests" in fields and "pass" in fields:
+                candidate_blocks.append((current[-1][3], next(iter(prefixes)), fields))
+        current.clear()
+
+    for line, end_pos in lines_offsets:
+        m = _NODE_SUMMARY_LINE_RE.match(line)
+        if m:
+            raw_prefix, key, val_str = m.group(1), m.group(2), m.group(3)
+            if key != "duration_ms" and "." in val_str:
+                flush()
+                continue
+            norm_prefix = "ℹ" if raw_prefix.startswith("ℹ") else "#"
+            current.append((norm_prefix, key, val_str, end_pos))
+        else:
+            flush()
+    flush()
+
+    if not candidate_blocks:
+        return None
+
+    block_end, prefix, fields = candidate_blocks[-1]
+    tests = fields["tests"]
+    passed = fields["pass"]
+    failed = fields.get("fail", 0)
+    cancelled = fields.get("cancelled", 0)
+    skipped = fields.get("skipped", 0) + fields.get("todo", 0)
+    accounted = passed + failed + cancelled + skipped
+    if accounted > tests:
+        return (block_end, _unrecognized_result())
+    if accounted < tests and (failed + cancelled) == 0:
+        return (block_end, _unrecognized_result())
+    reporter = "node_spec" if prefix == "ℹ" else "node_tap"
+    return (
+        block_end,
+        {
+            "recognized": True,
+            "reporter": reporter,
+            "tests_discovered": tests,
+            "tests_executed": passed + failed + cancelled,
+            "tests_skipped": skipped,
+            "tests_failed": failed,
+            "tests_errored": cancelled,
+        },
+    )
+
+
+def _parse_unittest_summary(text):
+    matches = list(_UNITTEST_SUMMARY_RE.finditer(text))
+    if not matches:
+        return None
+    m = matches[-1]
+    ran = int(m.group(1))
+    outcome = m.group(2)
+    detail_str = m.group(3) or ""
+    details = {
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "expected failures": 0,
+        "unexpected successes": 0,
+    }
+    if detail_str.strip():
+        for part in detail_str.split(","):
+            dm = _UNITTEST_DETAIL_RE.match(part)
+            if not dm:
+                return (m.end(), _unrecognized_result())
+            details[dm.group(1)] = int(dm.group(2))
+    tests_failed = details["failures"] + details["unexpected successes"]
+    tests_errored = details["errors"]
+    if outcome == "FAILED" and (tests_failed + tests_errored) == 0:
+        tests_failed = 1
+    tests_skipped = details["skipped"]
+    tests_discovered = max(ran, tests_skipped, tests_failed + tests_errored)
+    tests_executed = max(ran - tests_skipped, tests_failed + tests_errored)
+    return (
+        m.end(),
+        {
+            "recognized": True,
+            "reporter": "python_unittest",
+            "tests_discovered": tests_discovered,
+            "tests_executed": tests_executed,
+            "tests_skipped": tests_skipped,
+            "tests_failed": tests_failed,
+            "tests_errored": tests_errored,
+        },
+    )
+
+
+def _parse_cargo_summary(text):
+    matches = list(_CARGO_RESULT_RE.finditer(text))
+    if matches:
+        passed = sum(int(m.group(2)) for m in matches)
+        failed = sum(int(m.group(3)) for m in matches)
+        ignored = sum(int(m.group(4)) for m in matches)
+        if any(m.group(1) == "FAILED" for m in matches) and failed == 0:
+            failed = 1
+        executed = passed + failed
+        return (
+            matches[-1].end(),
+            {
+                "recognized": True,
+                "reporter": "cargo_test",
+                "tests_discovered": executed + ignored,
+                "tests_executed": executed,
+                "tests_skipped": ignored,
+                "tests_failed": failed,
+                "tests_errored": 0,
+            },
+        )
+    zero_matches = list(_CARGO_ZERO_RE.finditer(text))
+    if zero_matches:
+        return (
+            zero_matches[-1].end(),
+            {
+                "recognized": True,
+                "reporter": "cargo_test",
+                "tests_discovered": 0,
+                "tests_executed": 0,
+                "tests_skipped": 0,
+                "tests_failed": 0,
+                "tests_errored": 0,
+            },
+        )
+    return None
+
+
+def _parse_pytest_summary(text):
+    valid = []
+    for m in _PYTEST_SUMMARY_RE.finditer(text):
+        tokens = _PYTEST_TOKEN_RE.findall(m.group(1))
+        counts = {}
+        has_test_token = False
+        for num_s, raw_key in tokens:
+            key = raw_key.lower()
+            if key in ("warning", "warnings"):
+                continue
+            has_test_token = True
+            if key in ("error", "errors"):
+                key = "errors"
+            counts[key] = counts.get(key, 0) + int(num_s)
+        if has_test_token:
+            valid.append((m.end(), counts))
+    if valid:
+        end_pos, counts = valid[-1]
+        passed = counts.get("passed", 0)
+        failed = counts.get("failed", 0)
+        errored = counts.get("errors", 0)
+        skipped = counts.get("skipped", 0)
+        xfailed = counts.get("xfailed", 0)
+        xpassed = counts.get("xpassed", 0)
+        executed = passed + failed + errored + xfailed + xpassed
+        return (
+            end_pos,
+            {
+                "recognized": True,
+                "reporter": "pytest",
+                "tests_discovered": executed + skipped,
+                "tests_executed": executed,
+                "tests_skipped": skipped,
+                "tests_failed": failed,
+                "tests_errored": errored,
+            },
+        )
+    empty_matches = list(_PYTEST_EMPTY_RE.finditer(text))
+    if empty_matches:
+        return (
+            empty_matches[-1].end(),
+            {
+                "recognized": True,
+                "reporter": "pytest",
+                "tests_discovered": 0,
+                "tests_executed": 0,
+                "tests_skipped": 0,
+                "tests_failed": 0,
+                "tests_errored": 0,
+            },
+        )
+    return None
+
+
+def _parse_jest_summary(text):
+    matches = list(_JEST_TESTS_RE.finditer(text))
+    if not matches:
+        return None
+    m = matches[-1]
+    tokens = _JEST_TOKEN_RE.findall(m.group(1))
+    tok = {}
+    for num_s, raw_key in tokens:
+        key = raw_key.lower()
+        if key in tok:
+            return (m.end(), _unrecognized_result())
+        tok[key] = int(num_s)
+    passed = tok.get("passed", 0)
+    failed = tok.get("failed", 0)
+    skipped = tok.get("skipped", 0) + tok.get("pending", 0) + tok.get("todo", 0)
+    executed = passed + failed
+    accounted = executed + skipped
+    if "total" in tok:
+        total = tok["total"]
+        if accounted > total or (accounted < total and failed == 0):
+            return (m.end(), _unrecognized_result())
+        discovered = total
+    else:
+        discovered = accounted
+    return (
+        m.end(),
+        {
+            "recognized": True,
+            "reporter": "jest_vitest",
+            "tests_discovered": discovered,
+            "tests_executed": executed,
+            "tests_skipped": skipped,
+            "tests_failed": failed,
+            "tests_errored": 0,
+        },
+    )
+
+
+def _parse_mocha_summary(lines_offsets):
+    blocks = []
+    current = []
+
+    def flush():
+        if not current:
+            return
+        keys = [k for k, _, _ in current]
+        if len(keys) == len(set(keys)):
+            fields = {k: v for k, v, _ in current}
+            blocks.append((current[-1][2], fields))
+        current.clear()
+
+    for line, end_pos in lines_offsets:
+        m = _MOCHA_LINE_RE.match(line)
+        if m:
+            current.append((m.group(2).lower(), int(m.group(1)), end_pos))
+        else:
+            flush()
+    flush()
+
+    if not blocks:
+        return None
+    block_end, fields = blocks[-1]
+    passed = fields.get("passing", 0)
+    failed = fields.get("failing", 0)
+    skipped = fields.get("pending", 0)
+    executed = passed + failed
+    return (
+        block_end,
+        {
+            "recognized": True,
+            "reporter": "mocha",
+            "tests_discovered": executed + skipped,
+            "tests_executed": executed,
+            "tests_skipped": skipped,
+            "tests_failed": failed,
+            "tests_errored": 0,
+        },
+    )
+
+
+def _parse_maven_summary(text):
+    detail = list(_MAVEN_DETAIL_RE.finditer(text))
+    if detail:
+        m = detail[-1]
+        run, failures, errors, skipped = map(int, m.groups())
+        if failures + errors + skipped > run:
+            return (m.end(), _unrecognized_result())
+        executed = max(run - skipped, failures + errors)
+        return (
+            m.end(),
+            {
+                "recognized": True,
+                "reporter": "maven_surefire",
+                "tests_discovered": run,
+                "tests_executed": executed,
+                "tests_skipped": skipped,
+                "tests_failed": failures,
+                "tests_errored": errors,
+            },
+        )
+    simple = list(_MAVEN_SIMPLE_RE.finditer(text))
+    if simple:
+        m = simple[-1]
+        run = int(m.group(1))
+        return (
+            m.end(),
+            {
+                "recognized": True,
+                "reporter": "maven_surefire",
+                "tests_discovered": run,
+                "tests_executed": run,
+                "tests_skipped": 0,
+                "tests_failed": 0,
+                "tests_errored": 0,
+            },
+        )
+    return None
+
+
+def _parse_dotnet_summary(text):
+    modern = list(_DOTNET_MODERN_RE.finditer(text))
+    if modern:
+        m = modern[-1]
+        prefix = m.group(1).lower()
+        failed, passed, skipped, total = map(int, m.groups()[1:])
+        executed = passed + failed
+        accounted = executed + skipped
+        if accounted > total or (accounted < total and failed == 0):
+            return (m.end(), _unrecognized_result())
+        if prefix == "failed" and failed == 0:
+            failed = 1
+            executed = max(executed, 1)
+        return (
+            m.end(),
+            {
+                "recognized": True,
+                "reporter": "dotnet_test",
+                "tests_discovered": total,
+                "tests_executed": executed,
+                "tests_skipped": skipped,
+                "tests_failed": failed,
+                "tests_errored": 0,
+            },
+        )
+    legacy = list(_DOTNET_LEGACY_TOTAL_RE.finditer(text))
+    if legacy:
+        m = legacy[-1]
+        total = int(m.group(1))
+        tail = text[m.start():]
+        mp = _DOTNET_LEGACY_PASSED_RE.search(tail)
+        mf = _DOTNET_LEGACY_FAILED_RE.search(tail)
+        ms = _DOTNET_LEGACY_SKIPPED_RE.search(tail)
+        end_pos = max([m.end()] + [m.start() + x.end() for x in (mp, mf, ms) if x])
+        if total == 0:
+            return (
+                end_pos,
+                {
+                    "recognized": True,
+                    "reporter": "dotnet_test",
+                    "tests_discovered": 0,
+                    "tests_executed": 0,
+                    "tests_skipped": 0,
+                    "tests_failed": 0,
+                    "tests_errored": 0,
+                },
+            )
+        if mp or mf or ms:
+            passed = int(mp.group(1)) if mp else 0
+            failed = int(mf.group(1)) if mf else 0
+            skipped = int(ms.group(1)) if ms else 0
+            executed = passed + failed
+            accounted = executed + skipped
+            if accounted > total or (accounted < total and failed == 0):
+                return (end_pos, _unrecognized_result())
+            return (
+                end_pos,
+                {
+                    "recognized": True,
+                    "reporter": "dotnet_test",
+                    "tests_discovered": total,
+                    "tests_executed": executed,
+                    "tests_skipped": skipped,
+                    "tests_failed": failed,
+                    "tests_errored": 0,
+                },
+            )
+    return None
+
+
+def _parse_go_summary(lines_offsets):
+    no_tests = 0
+    failed = 0
+    passed = 0
+    last_end = -1
+    for line, end_pos in lines_offsets:
+        if _GO_NO_FILES_RE.match(line) or _GO_NO_TESTS_RE.match(line):
+            no_tests += 1
+            last_end = end_pos
+        elif _GO_FAIL_RE.match(line):
+            failed += 1
+            last_end = end_pos
+        elif _GO_OK_RE.match(line):
+            passed += 1
+            last_end = end_pos
+    if no_tests + failed + passed > 0:
+        executed = passed + failed
+        return (
+            last_end,
+            {
+                "recognized": True,
+                "reporter": "go_test",
+                "tests_discovered": executed,
+                "tests_executed": executed,
+                "tests_skipped": 0,
+                "tests_failed": failed,
+                "tests_errored": 0,
+            },
+        )
+    return None
+
+
+def parse_command_test_output(output):
+    """Parse structured test runner summary output without accepting individual success lines."""
+    text = _normalize_test_output(output)
+    if not text.strip():
+        return _unrecognized_result()
+    lines_offsets = _lines_with_offsets(text)
+    candidates = []
+    for res in (
+        _parse_node_summary(lines_offsets),
+        _parse_unittest_summary(text),
+        _parse_cargo_summary(text),
+        _parse_pytest_summary(text),
+        _parse_jest_summary(text),
+        _parse_mocha_summary(lines_offsets),
+        _parse_maven_summary(text),
+        _parse_dotnet_summary(text),
+        _parse_go_summary(lines_offsets),
+    ):
+        if res is not None:
+            candidates.append(res)
+    if not candidates:
+        return _unrecognized_result()
+    best_end = max(end_pos for end_pos, _ in candidates)
+    for end_pos, parsed in candidates:
+        if end_pos == best_end:
+            return parsed
+    return _unrecognized_result()
+
+
+def evaluate_command_test_result(returncode, output, *, skip_policy="forbid", require_executed_tests=True):
+    """Classify a command exit code and output into PASS/FAIL with structured test counts and reasons."""
+    if skip_policy not in SKIP_POLICIES:
+        raise ValueError(f"Unsupported skip_policy: {skip_policy}")
+    if type(require_executed_tests) is not bool:
+        raise ValueError("require_executed_tests must be a boolean.")
+    if not require_executed_tests:
+        if returncode == 0:
+            return {"status": "PASS"}
+        return {"status": "FAIL", "reason": "nonzero_exit"}
+
+    parsed = parse_command_test_output(output)
+    if not parsed["recognized"]:
+        return {
+            "status": "FAIL",
+            "reason": "nonzero_exit" if returncode != 0 else "unknown_test_output",
+        }
+
+    discovered = parsed["tests_discovered"]
+    executed = parsed["tests_executed"]
+    skipped = parsed["tests_skipped"]
+    failed = parsed["tests_failed"]
+    errored = parsed["tests_errored"]
+    meta = {
+        "reporter": parsed["reporter"],
+        "tests_discovered": discovered,
+        "tests_executed": executed,
+        "tests_skipped": skipped,
+        "tests_failed": failed,
+        "tests_errored": errored,
+        "partial_skips": bool(executed > 0 and skipped > 0),
+    }
+
+    if returncode != 0:
+        if failed + errored > 0:
+            return {**meta, "status": "FAIL", "reason": "test_failures"}
+        if discovered == 0:
+            return {**meta, "status": "FAIL", "reason": "zero_tests_discovered"}
+        if executed == 0 and skipped > 0:
+            return {**meta, "status": "FAIL", "reason": "all_tests_skipped"}
+        if executed == 0:
+            return {**meta, "status": "FAIL", "reason": "zero_tests_executed"}
+        return {**meta, "status": "FAIL", "reason": "nonzero_exit"}
+
+    if failed + errored > 0:
+        return {**meta, "status": "FAIL", "reason": "test_failures"}
+    if discovered == 0:
+        return {**meta, "status": "FAIL", "reason": "zero_tests_discovered"}
+    if executed == 0 and skipped > 0:
+        return {**meta, "status": "FAIL", "reason": "all_tests_skipped"}
+    if executed == 0:
+        return {**meta, "status": "FAIL", "reason": "zero_tests_executed"}
+    if skipped > 0 and skip_policy == "forbid":
+        return {**meta, "status": "FAIL", "reason": "skipped_tests_forbidden"}
+    return {**meta, "status": "PASS"}
 
 
 def _is_nonempty_str(value):
@@ -800,6 +1387,69 @@ def validate_delivery_verification(verification, review_approval, expected_head_
                     "reason": "invalid_verification_field",
                     "errors": [f"verification.{opt_field} must be a non-empty string when provided."],
                 }
+    req_tests = verification.get("require_executed_tests")
+    if "require_executed_tests" in verification and req_tests is not None:
+        if type(req_tests) is not bool:
+            return {
+                "valid": False,
+                "reason": "invalid_verification_field",
+                "errors": ["verification.require_executed_tests must be a boolean when provided."],
+            }
+    if "partial_skips" in verification and verification["partial_skips"] is not None:
+        if type(verification["partial_skips"]) is not bool:
+            return {
+                "valid": False,
+                "reason": "invalid_verification_field",
+                "errors": ["verification.partial_skips must be a boolean when provided."],
+            }
+    skip_policy = verification.get("skip_policy")
+    if "skip_policy" in verification and skip_policy is not None:
+        if skip_policy not in SKIP_POLICIES:
+            return {
+                "valid": False,
+                "reason": "invalid_verification_field",
+                "errors": ["verification.skip_policy must be 'forbid' or 'allow_partial' when provided."],
+            }
+    for count_field in ("tests_discovered", "tests_executed", "tests_skipped", "tests_failed", "tests_errored"):
+        if count_field in verification and verification[count_field] is not None:
+            cval = verification[count_field]
+            if type(cval) is not int or cval < 0:
+                return {
+                    "valid": False,
+                    "reason": "invalid_verification_field",
+                    "errors": [f"verification.{count_field} must be a non-negative integer when provided."],
+                }
+    if (verification.get("tests_failed") or 0) > 0 or (verification.get("tests_errored") or 0) > 0:
+        return {
+            "valid": False,
+            "reason": "verification_not_passing",
+            "errors": ["Verification receipt cannot pass with non-zero tests_failed or tests_errored."],
+        }
+    if req_tests is not False:
+        if "tests_discovered" in verification and verification["tests_discovered"] == 0:
+            return {
+                "valid": False,
+                "reason": "verification_zero_tests_discovered",
+                "errors": ["Verification receipt must discover at least one test."],
+            }
+        if "tests_executed" in verification and (verification["tests_executed"] is None or verification["tests_executed"] == 0):
+            return {
+                "valid": False,
+                "reason": "verification_zero_tests_executed",
+                "errors": ["Verification receipt must execute at least one test."],
+            }
+        if req_tests is True and verification.get("tests_executed") is None:
+            return {
+                "valid": False,
+                "reason": "verification_zero_tests_executed",
+                "errors": ["Test-bearing verification receipt requires a positive tests_executed count."],
+            }
+        if (verification.get("tests_skipped") or 0) > 0 and skip_policy != "allow_partial":
+            return {
+                "valid": False,
+                "reason": "verification_skipped_tests_forbidden",
+                "errors": ["Verification receipt contains skipped tests without skip_policy='allow_partial'."],
+            }
 
     hb = review_approval.get("head_binding")
     mode = hb.get("mode") if isinstance(hb, dict) else "committed_head"
@@ -915,28 +1565,109 @@ def verify_read_only_checkout(before, after):
     return before == after
 
 
-def run_verification_loop(repo_root, mode="full", modules=None, base_ref="main"):
-    """Run affected-only or full unittest verification bound to the current candidate_digest."""
+def run_verification_loop(
+    repo_root,
+    mode="full",
+    modules=None,
+    base_ref="main",
+    command=None,
+    require_executed_tests=True,
+    skip_policy="forbid",
+):
+    """Run affected-only, full, or explicit-command verification bound to the current candidate_digest."""
     root = Path(repo_root).resolve(strict=True)
     if mode not in ("affected", "full"):
         raise ValueError(f"Unsupported verification mode: {mode}")
-    if mode == "affected":
-        if not modules:
-            raise ValueError("affected mode requires at least one test module.")
-        cmd = [sys.executable, "-m", "unittest", *modules, "-v"]
+    if skip_policy not in SKIP_POLICIES:
+        raise ValueError(f"Unsupported skip_policy: {skip_policy}")
+    if type(require_executed_tests) is not bool:
+        raise ValueError("require_executed_tests must be a boolean.")
+
+    mod_list = list(modules) if modules else []
+    if command is not None:
+        if mod_list:
+            raise ValueError("command cannot be combined with modules.")
+        if (
+            not isinstance(command, (list, tuple))
+            or not command
+            or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in command)
+        ):
+            raise ValueError("command must be a non-empty sequence of non-empty strings.")
+        cmd = list(command)
     else:
-        cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+        if not require_executed_tests:
+            raise ValueError("require_executed_tests=False (--build-only) requires an explicit non-test command.")
+        if mode == "affected":
+            if not mod_list:
+                raise ValueError("affected mode requires at least one test module.")
+            cmd = [sys.executable, "-m", "unittest", *mod_list, "-v"]
+        else:
+            cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run(cmd, cwd=str(root), env=env, capture_output=True, encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        snap = collect_git_snapshot(root, base_ref=base_ref)
+        candidate_digest = compute_snapshot_candidate_digest(snap)
+        return {
+            "mode": mode,
+            "status": "NOT_RUN",
+            "reason": "missing_tool",
+            "error": type(exc).__name__,
+            "tool": Path(cmd[0]).name,
+            "exit_code": None,
+            "command": cmd,
+            "require_executed_tests": require_executed_tests,
+            "skip_policy": skip_policy,
+            "reporter": None,
+            "partial_skips": False,
+            "tests_discovered": None,
+            "tests_executed": None,
+            "tests_skipped": None,
+            "tests_failed": None,
+            "tests_errored": None,
+            "base_sha": snap["base_sha"],
+            "head_sha": snap["head_sha"],
+            "working_tree_dirty": snap["working_tree_dirty"],
+            "candidate_tree_digest": snap["candidate_tree_digest"],
+            "candidate_digest": candidate_digest,
+        }
+
+    combined = _combine_streams(proc.stdout, proc.stderr)
+    ev = evaluate_command_test_result(
+        proc.returncode,
+        combined,
+        skip_policy=skip_policy,
+        require_executed_tests=require_executed_tests,
+    )
     snap = collect_git_snapshot(root, base_ref=base_ref)
     candidate_digest = compute_snapshot_candidate_digest(snap)
     return {
         "mode": mode,
-        "status": "PASS" if proc.returncode == 0 else "FAIL",
+        "status": ev["status"],
+        "reason": ev.get("reason"),
         "exit_code": proc.returncode,
         "command": cmd,
+        "require_executed_tests": require_executed_tests,
+        "skip_policy": skip_policy,
+        "reporter": ev.get("reporter"),
+        "partial_skips": ev.get("partial_skips", False),
+        "tests_discovered": ev.get("tests_discovered"),
+        "tests_executed": ev.get("tests_executed"),
+        "tests_skipped": ev.get("tests_skipped"),
+        "tests_failed": ev.get("tests_failed"),
+        "tests_errored": ev.get("tests_errored"),
         "base_sha": snap["base_sha"],
         "head_sha": snap["head_sha"],
         "working_tree_dirty": snap["working_tree_dirty"],

@@ -18,8 +18,9 @@ Use one argument per element, with the project root as working directory. Use a 
 ### v1 to v2 checks and JUnit XML evidence
 
 - **v1 (`version: 1`)**: command-only checks (`{id, argv}`) remain supported for build/lint commands that pass on exit 0 without a test count.
-- **v2 (`version: 2`)**: adds optional `scope` and `kind: "junit"` with `report_path` and `skip_policy` (`"forbid"` default, or `"allow_partial"`).
+- **v2 (`version: 2`)**: adds optional `scope`, `kind: "junit"` with `report_path`, `require_executed_tests: true` for test-bearing command checks, and `skip_policy` (`"forbid"` default, or `"allow_partial"`).
 - A `junit` check fails if the command exits nonzero (even if XML says passed), if the report is stale or malformed, if test cases are duplicated, if 0 tests are discovered, if all tests are skipped, or if skips occur under `"forbid"`.
+- A `require_executed_tests: true` command check captures structured test counts across supported reporters (including Node default `spec` and `--test-reporter=tap` summary blocks, Python `unittest`, `pytest`, `cargo test`, `go test`, Jest/Vitest, Mocha, Maven Surefire, and `dotnet test`) without accepting individual passing lines as a full run. It distinguishes `zero_tests_discovered`, `all_tests_skipped`, `zero_tests_executed`, `skipped_tests_forbidden`, `test_failures`, `unknown_test_output`, `nonzero_exit`, and `NOT_RUN` (missing tool), records `partial_skips`, preserves build-only checks (`require_executed_tests` omitted or `false`), and never overrides a nonzero exit code with passing text.
 - `--policy <path>` ([verify-policy.schema.json](../schemas/verify-policy.schema.json)) enforces `mandatory_ids` and `expected_scope` independently of `checks.json`.
 
 | Exit | Status | Meaning |
