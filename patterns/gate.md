@@ -1,0 +1,24 @@
+# Portable gate contract
+
+`assess` reports known root files, matching first-level modules and candidate IDs. It reads no project code beyond package.json metadata. `plan` prints additions as a unified diff. `apply` repeats discovery and adds only the displayed kinds of files. Both refuse an existing `.agent-harness` path. Check the target again if it changed after preview. Exclusive creation avoids overwriting files. A write error may leave a partial directory that needs inspection.
+
+Configure `.agent-harness/checks.json` as an ordered list of required commands. See the [JSON schema](../schemas/checks.schema.json). The runner additionally rejects duplicate fields and duplicate IDs. Example for a Python project with pytest already available in the active environment:
+
+```json
+{
+  "version": 1,
+  "checks": [{"id": "unit", "argv": ["{python}", "-m", "pytest", "tests"]}]
+}
+```
+
+Use one argument per element, with the project root as working directory. Use a reviewed wrapper for multi-step jobs. The first element `{python}` selects the running interpreter. Never insert untrusted strings, shell fragments or credentials. Executing checks runs project code with the current user's privileges. Inspect CI, the configuration and scripts first, including changes in incoming branches.
+
+`python .agent-harness/verify.py` emits JSON on stdout. Child output goes to stderr and may be sensitive. No report file is written. Use the exit code and JSON from the same invocation. Check the run ID, optional Git HEAD, configuration digest and expected check IDs. HEAD alone cannot identify uncommitted inputs. CI must independently bind evidence to the reviewed inputs and enforce the expected checks.
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| 0 | PASS | Every configured command exited successfully |
+| 1 | FAIL | At least one command returned nonzero |
+| 2 | NOT_RUN or PARTIAL | Configuration missing, empty, invalid, changed during execution or a command could not start |
+
+If the process is interrupted, never use a previous receipt. A command may silently skip tests or read stale build products. Use native test counts, fresh artifacts and an independently maintained expected inventory when that matters. This gate is not a sandbox or a source of independent approval.
