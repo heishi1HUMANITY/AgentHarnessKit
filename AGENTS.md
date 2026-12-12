@@ -16,4 +16,4 @@ When using this kit on a project, keep the kit root and the target root distinct
 | Audit an existing harness | [Audit](skills/harness-audit/SKILL.md) |
 | Prevent a repeated mistake | [Improvement](skills/harness-improvement/SKILL.md) |
 
-For kit development, run `python -m unittest discover -s tests -v`. Keep the CLI and generated gate standard-library only. Use synthetic fixtures. Add failure cases for changes to verification semantics. Never run a discovered target command during inventory or installation.
+For kit development, run `python tools/verify_kit.py --mode full` (or `python -m unittest discover -s tests -v`). Keep the CLI and generated gate standard-library only. Use synthetic fixtures. Add failure cases for changes to verification semantics. Never run a discovered target command during inventory or installation.

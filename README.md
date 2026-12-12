@@ -104,4 +104,11 @@ AI は Markdown の指示だけを参照し、既存のビルドツールで同�
 
 **キット自体を検証するには？**
 
-キットのルートで `python -m unittest discover -s tests -v` を実行します。
+キットのルートで単一の検証コマンドを実行します（Windows / Linux の GitHub Actions CI でも同じコマンドを実行します）。
+
+```sh
+python tools/verify_kit.py --mode full
+python tools/verify_kit.py --mode fast --module tests.test_kit
+```
+
+必須 CI チェック名: `Kit Verification (ubuntu-latest, 3.10)`, `Kit Verification (ubuntu-latest, 3.12)`, `Kit Verification (windows-latest, 3.10)`, `Kit Verification (windows-latest, 3.12)`。単体テストのみ実行する場合は `python -m unittest discover -s tests -v` を使います。
