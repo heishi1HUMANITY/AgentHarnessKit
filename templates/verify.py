@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import uuid
@@ -38,7 +39,7 @@ def load_checks(raw):
     if not isinstance(checks, list):
         raise ValueError("expected an array of checks")
     seen = set()
-    allowed_v2 = {"id", "argv", "kind", "report_path", "skip_policy"}
+    allowed_v2 = {"id", "argv", "kind", "report_path", "skip_policy", "require_executed_tests"}
     for check in checks:
         if not isinstance(check, dict):
             raise ValueError("each check must be an object")
@@ -64,6 +65,9 @@ def load_checks(raw):
         sp = check.get("skip_policy")
         if sp is not None and sp not in ("forbid", "allow_partial"):
             raise ValueError("skip_policy must be 'forbid' or 'allow_partial'")
+        ret_flag = check.get("require_executed_tests")
+        if ret_flag is not None and type(ret_flag) is not bool:
+            raise ValueError("require_executed_tests must be a boolean")
     return scope, checks
 
 
@@ -186,6 +190,26 @@ def _resolve_argv(raw_argv):
     return argv
 
 
+_EMPTY_TEST_RE = re.compile(
+    r"(Ran 0 tests?|NO TESTS RAN|collected 0 items|\b0 passing\b|# tests 0\b|"
+    r"running 0 tests|Total tests:\s*0|\[no test files\]|\b0 passed\b|"
+    r"Tests run:\s*0\b)",
+    re.IGNORECASE,
+)
+_POSITIVE_TEST_RE = re.compile(
+    r"(Ran [1-9]\d* tests?|\b[1-9]\d* passing\b|# pass [1-9]\d*|"
+    r"\b[1-9]\d* passed\b|test result: ok\.\s*[1-9]\d* passed|"
+    r"Tests run:\s*[1-9]\d*|Passed:\s*[1-9]\d*|^ok\s+\S+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _has_executed_tests(output):
+    if not output or _EMPTY_TEST_RE.search(output):
+        return False
+    return bool(_POSITIVE_TEST_RE.search(output))
+
+
 def main(cli_args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, help="Optional independent policy JSON path")
@@ -236,13 +260,39 @@ def main(cli_args=None):
             report_path = (ROOT / check["report_path"]).resolve()
             pre_sig = _file_sig(report_path)
         try:
-            proc = subprocess.run(argv, cwd=ROOT, stdout=sys.stderr, stdin=subprocess.DEVNULL)
+            require_tests = bool(check.get("require_executed_tests")) and kind == "command"
+            if require_tests:
+                proc = subprocess.run(
+                    argv,
+                    cwd=ROOT,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    stdin=subprocess.DEVNULL,
+                )
+                if proc.stdout:
+                    sys.stderr.write(proc.stdout)
+                    sys.stderr.flush()
+            else:
+                proc = subprocess.run(argv, cwd=ROOT, stdout=sys.stderr, stdin=subprocess.DEVNULL)
             if proc.returncode != 0:
                 row = {"id": key, "kind": kind, "status": "FAIL", "exit": proc.returncode}
+                if require_tests and _EMPTY_TEST_RE.search(proc.stdout or ""):
+                    row["reason"] = "zero_tests_executed"
             elif kind == "junit":
                 sp = check.get("skip_policy", default_skip_policy)
                 j_res = _inspect_junit(report_path, pre_sig, sp)
                 row = {"id": key, "kind": kind, "exit": proc.returncode, **j_res}
+            elif require_tests and not _has_executed_tests(proc.stdout):
+                row = {
+                    "id": key,
+                    "kind": kind,
+                    "status": "FAIL",
+                    "exit": proc.returncode,
+                    "reason": "zero_tests_executed",
+                }
             else:
                 row = {"id": key, "kind": kind, "status": "PASS", "exit": proc.returncode}
         except OSError as error:

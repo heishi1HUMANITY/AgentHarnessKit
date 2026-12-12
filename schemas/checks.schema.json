@@ -23,7 +23,8 @@
           },
           "kind": {"type": "string", "enum": ["command", "junit"]},
           "report_path": {"type": "string", "minLength": 1},
-          "skip_policy": {"type": "string", "enum": ["forbid", "allow_partial"]}
+          "skip_policy": {"type": "string", "enum": ["forbid", "allow_partial"]},
+          "require_executed_tests": {"type": "boolean"}
         }
       }
     }
