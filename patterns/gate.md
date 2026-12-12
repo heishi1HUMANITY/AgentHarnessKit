@@ -47,3 +47,5 @@ Run `python tools/kit.py diagnose <target>` (read-only) to inspect installed `.a
 ## Existing CI integration and protected changes
 
 Use `python tools/kit.py ci-propose <target>` (read-only) to inspect existing CI workflows and generate an opt-in proposal that preserves all existing jobs, or a minimal workflow example ([examples/ci-integration](../examples/ci-integration/README.md)) when no CI exists. Target onboarding never couples to `.github/workflows/kit-ci.yml`. Use `ci-verify` ([ci_integration.py](../tools/ci_integration.py), [ci-policy.schema.json](../schemas/ci-policy.schema.json)) to bind protected surface changes (`runner`, `policy`, `fixtures`, `test_skips`, `model_bounds`, `expected_ids`) to an external owner approval and exact revision/diff digests.
+
+See [adoption-guide.md](../docs/adoption-guide.md) for the end-to-end adoption walkthrough, local conformance procedure, and model assumptions.
