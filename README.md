@@ -63,14 +63,14 @@ python examples/demo.py
 
 ```sh
 python tools/kit.py assess "../my-project"
-python tools/kit.py plan "../my-project" --check node-test
-python tools/kit.py apply "../my-project" --check node-test
+python tools/kit.py plan "../my-project" --check node-test --plan-out /tmp/my-project-plan.json
+python tools/kit.py apply "../my-project" --plan /tmp/my-project-plan.json
 ```
 
 - `assess` はルートと直下の構成を調べます。検査候補はルートのみです。複数アプリの構成では CI も確認します。
-- `plan` はファイルを作らず、追加予定の内容を表示します。
-- `apply` は `.agent-harness/checks.json` と `.agent-harness/verify.py` を作成します。`AGENTS.md` は存在しない場合だけ作成します。既存の `.agent-harness` があれば停止します。
-- `--check` は候補の ID ごとに指定します。省略時は空の検査設定になり、検査を登録するまで成功扱いになりません。
+- `plan` はファイルを作らず、追加予定の差分と整合性ダイジェスト（`--plan-out` で対象外に保存）を出力します。検査なしの場合は `--scaffold-only` を明示します。
+- `apply` は `--plan` でレビュー済み計画を受け取り、入力・テンプレート・出力の一致を検証してから `.agent-harness/checks.json` と `.agent-harness/verify.py` を作成します。計画の整合性検証と人による承認は別です。`AGENTS.md` は存在しない場合だけ作成します。既存の `.agent-harness` があれば停止します。
+- `--check` は候補の ID ごとに指定します。`--scaffold-only` 時は空の検査設定になり、検査を登録して実行するまで `READY` になりません。
 
 導入コマンドは対象プロジェクトのスクリプトを実行しません。検査設定と呼び出し先を確認したうえで、信頼できる対象プロジェクトのルートから次を実行します。
 

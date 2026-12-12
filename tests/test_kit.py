@@ -36,6 +36,13 @@ class Project(unittest.TestCase):
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_text(body, encoding="utf-8")
 
+    def apply_via_plan(self, *plan_args, code=0):
+        plan_dir = Path(TemporaryDirectory(prefix="kit-plan-").name)
+        self.addCleanup(lambda: plan_dir.exists() and __import__("shutil").rmtree(plan_dir, ignore_errors=True))
+        plan_path = plan_dir / "plan.json"
+        self.cli("plan", *plan_args, "--plan-out", plan_path)
+        return self.cli("apply", "--plan", plan_path, code=code)
+
     def test_inventory_preserves_files_and_hides_script_contents(self):
         self.fixture("package.json", json.dumps({"scripts": {"test": "echo PRIVATE > ran"}}))
         self.fixture("pnpm-lock.yaml")
@@ -49,11 +56,14 @@ class Project(unittest.TestCase):
         data = json.loads(assessment)
         self.assertEqual(data["nested"], {"android": ["JVM / Gradle"]})
         self.assertEqual(data["candidates"]["node-test"], ["pnpm", "run", "test"])
-        plan = self.cli("plan", "--check", "node-test").stdout
+        plan_dir = Path(TemporaryDirectory(prefix="kit-plan-").name)
+        self.addCleanup(lambda: plan_dir.exists() and __import__("shutil").rmtree(plan_dir, ignore_errors=True))
+        plan_path = plan_dir / "plan.json"
+        plan = self.cli("plan", "--check", "node-test", "--plan-out", plan_path).stdout
         self.assertIn("+++ .agent-harness/checks.json", plan)
         self.assertNotIn("+++ AGENTS.md", plan)
         self.assertEqual(before, contents())
-        self.cli("apply", "--check", "node-test")
+        self.cli("apply", "--plan", plan_path)
         self.assertEqual((self.root / "AGENTS.md").read_bytes(), b"team rules")
         self.assertFalse((self.root / "ran").exists())
         self.assertEqual(json.loads(self.config.read_bytes())["checks"][0]["argv"],
@@ -61,22 +71,26 @@ class Project(unittest.TestCase):
 
     def test_empty_target_and_repeated_apply(self):
         self.assertEqual(json.loads(self.cli("assess").stdout)["mode"], "empty")
-        self.cli("apply")
+        plan_dir = Path(TemporaryDirectory(prefix="kit-plan-").name)
+        self.addCleanup(lambda: plan_dir.exists() and __import__("shutil").rmtree(plan_dir, ignore_errors=True))
+        plan_path = plan_dir / "plan.json"
+        self.cli("plan", "--scaffold-only", "--plan-out", plan_path)
+        self.cli("apply", "--plan", plan_path)
         self.assertTrue((self.root / "AGENTS.md").is_file())
         self.assertEqual(self.receipt(2)["status"], "NOT_RUN")
         self.config.write_bytes(b"team data")
-        self.cli("apply", code=1)
+        self.cli("apply", "--plan", plan_path, code=1)
         self.assertEqual(self.config.read_bytes(), b"team data")
 
     def test_reject_unknown_or_repeated_checks_before_writing(self):
         self.fixture("Cargo.toml")
-        self.cli("apply", "--check", "made-up", code=1)
-        self.cli("apply", "--check", "rust-test", "--check", "rust-test", code=1)
+        self.cli("plan", "--check", "made-up", code=1)
+        self.cli("plan", "--check", "rust-test", "--check", "rust-test", code=1)
         self.assertEqual([p.name for p in self.root.iterdir()], ["Cargo.toml"])
 
     def test_path_collision(self):
         self.fixture(".agent-harness", "original")
-        self.cli("apply", code=1)
+        self.cli("plan", "--scaffold-only", code=1)
         self.assertEqual(self.gate.read_bytes(), b"original")
         self.assertFalse((self.root / "AGENTS.md").exists())
 
@@ -105,7 +119,7 @@ class Project(unittest.TestCase):
         return json.loads(invoke(self.gate / "verify.py", code=code).stdout)
 
     def test_fresh_outcomes_do_not_leak_check_output(self):
-        self.cli("apply")
+        self.apply_via_plan("--scaffold-only")
         good = ["{python}", "-c", "print('private fixture')"]
         self.configure(good)
         first = self.receipt(0)
@@ -124,12 +138,12 @@ class Project(unittest.TestCase):
         self.assertEqual([row["exit"] for row in last["results"]], [7, 0])
 
     def test_changed_config_invalidates_success(self):
-        self.cli("apply")
+        self.apply_via_plan("--scaffold-only")
         self.configure(["{python}", "-c", "open('.agent-harness/checks.json', 'w').close()"])
         self.assertEqual(self.receipt(2)["status"], "PARTIAL")
 
     def test_invalid_config_never_partially_executes(self):
-        self.cli("apply")
+        self.apply_via_plan("--scaffold-only")
         cmd = {"id": "one", "argv": ["{python}", "-c", "open('ran','w').close()"]}
         for bad in [cmd, {"id": "two", "argv": []}, dict(cmd, id="two", skip=True)]:
             self.config.write_text(json.dumps({"version": 1, "checks": [cmd, bad]}))

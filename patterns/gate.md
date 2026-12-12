@@ -1,6 +1,6 @@
 # Portable gate contract
 
-`assess` reports known root files, matching first-level modules and candidate IDs. It reads no project code beyond package.json metadata. `plan` prints additions as a unified diff. `apply` repeats discovery and adds only the displayed kinds of files. Both refuse an existing `.agent-harness` path. Check the target again if it changed after preview. Exclusive creation avoids overwriting files. A write error may leave a partial directory that needs inspection.
+`assess` reports known root files, matching first-level modules and candidate IDs. It reads no project code beyond package.json metadata. `plan` prints additions as a unified diff and writes a versioned plan artifact (see [install-plan.schema.json](../schemas/install-plan.schema.json)) outside the target via `--plan-out` (or `--scaffold-only` for an empty gate). `apply --plan <path>` re-verifies the target root, templates, input snapshot, checks, and outputs before writing. Plan integrity confirms inputs match the reviewed preview and is distinct from human authorization. Migrating from v0.1.0: run `plan --plan-out` before `apply --plan`. Exclusive creation avoids overwriting files. A write error may leave a partial directory that needs inspection.
 
 Configure `.agent-harness/checks.json` as an ordered list of required commands. See the [JSON schema](../schemas/checks.schema.json). The runner additionally rejects duplicate fields and duplicate IDs. Example for a Python project with pytest already available in the active environment:
 
