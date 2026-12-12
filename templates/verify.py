@@ -172,8 +172,15 @@ def _resolve_argv(raw_argv):
     argv = raw_argv.copy()
     if argv[0] == "{python}":
         argv[0] = sys.executable
-    if os.name == "nt" and argv[0] in ("npm", "pnpm", "yarn", "mvnw", "gradlew"):
-        argv[0] += ".cmd" if argv[0] != "gradlew" else ".bat"
+    if os.name == "nt":
+        if argv[0] in ("npm", "pnpm", "yarn", "mvnw", "gradlew", "composer"):
+            argv[0] += ".cmd" if argv[0] not in ("gradlew", "composer") else ".bat"
+        if argv[0].replace("\\", "/").startswith("vendor/bin/"):
+            bat_candidate = ROOT / (argv[0] + ".bat")
+            argv[0] = str(bat_candidate if bat_candidate.is_file() else (ROOT / argv[0]))
+    else:
+        if argv[0].replace("\\", "/").startswith("vendor/bin/"):
+            argv[0] = str(ROOT / argv[0])
     if argv[0] in ("gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"):
         argv[0] = str(ROOT / argv[0])
     return argv

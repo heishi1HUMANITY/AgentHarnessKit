@@ -96,7 +96,7 @@ PASS は登録したコマンドが成功したことを表します。テスト
 
 **対象側に Python を追加できない場合は？**
 
-AI は Markdown の指示だけを参照し、既存のビルドツールで同じ検証手順を構成できます。[技術スタック別の確認事項](adapters/stacks.md) を参照してください。
+AI は Markdown の指示だけを参照し、既存のビルドツールで同じ検証手順を構成できます。[技術スタック別の確認事項](adapters/stacks.md) および [Laravel ゲート設定例](examples/laravel-gate/README.md) を参照してください。
 
 **導入を取り消すには？**
 
