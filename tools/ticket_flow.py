@@ -255,6 +255,8 @@ def cmd_run(args):
             _merge_cli_evidence_field(evidence, "review_packet", packet_obj, "review_packet", aliases=("packet",))
         if args.prior:
             cli_priors = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.prior]
+            if not all(isinstance(item, dict) for item in cli_priors):
+                raise ValueError("--prior JSON files must each be an object.")
             existing_priors = evidence.get("prior_results")
             if existing_priors is not None and not isinstance(existing_priors, list):
                 raise ValueError("Evidence prior_results must be a list.")
@@ -394,6 +396,8 @@ def cmd_review(args):
         result = json.loads(Path(args.result).read_text(encoding="utf-8"))
         packet = json.loads(Path(args.packet).read_text(encoding="utf-8"))
         priors = [json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.prior or [])]
+        if not all(isinstance(item, dict) for item in priors):
+            raise ValueError("--prior JSON files must each be an object.")
         plan_text = Path(args.plan).read_text(encoding="utf-8") if args.plan else None
         checks = json.loads(Path(args.checks).read_text(encoding="utf-8")) if args.checks else None
         res = evaluate_review_gate(

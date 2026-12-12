@@ -51,13 +51,38 @@ def _norm_opt_identity(value, field_name):
 def _extract_identities(state):
     raw = state.get("identities")
     if raw is None:
-        return {k: None for k in IDENTITY_KEYS}
-    if not isinstance(raw, dict):
+        identities = {k: None for k in IDENTITY_KEYS}
+    elif not isinstance(raw, dict):
         raise ValueError("state.identities must be an object.")
-    unknown = sorted(set(raw.keys()) - set(IDENTITY_KEYS))
-    if unknown:
-        raise ValueError("Unknown state.identities field(s): " + ", ".join(unknown))
-    return {k: _norm_opt_identity(raw.get(k), f"identities.{k}") for k in IDENTITY_KEYS}
+    else:
+        unknown = sorted(set(raw.keys()) - set(IDENTITY_KEYS))
+        if unknown:
+            raise ValueError("Unknown state.identities field(s): " + ", ".join(unknown))
+        identities = {k: _norm_opt_identity(raw.get(k), f"identities.{k}") for k in IDENTITY_KEYS}
+
+    stages = state.get("stages")
+    if isinstance(stages, dict):
+        stage_bindings = (
+            ("preflight", ("designer_id", "designer_context")),
+            ("implement", ("author_id", "author_context")),
+        )
+        for stage_name, keys in stage_bindings:
+            rec = stages.get(stage_name)
+            if not isinstance(rec, dict):
+                continue
+            for key in keys:
+                if key in rec and rec[key] is not None:
+                    stage_val = _norm_opt_identity(rec[key], f"stages.{stage_name}.{key}")
+                    if identities[key] is None:
+                        raise ValueError(
+                            f"state.identities.{key} is missing while stages.{stage_name}.{key} is {stage_val!r}."
+                        )
+                    if identities[key] != stage_val:
+                        raise ValueError(
+                            f"state.identities.{key} ({identities[key]!r}) conflicts with "
+                            f"stages.{stage_name}.{key} ({stage_val!r})."
+                        )
+    return identities
 
 
 def _merge_identities(state, ev, allowed_keys):
@@ -240,24 +265,46 @@ def _extract_review_evidence(stage_name, ev):
     return result, packet, False
 
 
-def _collect_stage7_prior_results(state, ev=None):
+def _collect_stage_prior_results(state, stage_name, ev=None):
     priors = []
-    impl_rev = state["stages"].get("impl_review")
-    if isinstance(impl_rev, dict) and isinstance(impl_rev.get("review_result"), dict):
-        priors.append(impl_rev["review_result"])
-    re_rev = state["stages"].get("re_review")
-    if isinstance(re_rev, dict):
-        stored = re_rev.get("prior_results")
+    stages = state.get("stages", {})
+    if stage_name == "re_review":
+        impl_rev = stages.get("impl_review")
+        if isinstance(impl_rev, dict):
+            impl_priors = impl_rev.get("prior_results")
+            if impl_priors is not None:
+                if not isinstance(impl_priors, list) or not all(isinstance(x, dict) for x in impl_priors):
+                    raise ValueError("stages.impl_review.prior_results must be a list of review result objects.")
+                priors.extend(impl_priors)
+            if isinstance(impl_rev.get("review_result"), dict):
+                priors.append(impl_rev["review_result"])
+
+    stage_rec = stages.get(stage_name)
+    if isinstance(stage_rec, dict):
+        stored = stage_rec.get("prior_results")
         if stored is not None:
             if not isinstance(stored, list) or not all(isinstance(x, dict) for x in stored):
-                raise ValueError("stages.re_review.prior_results must be a list of review result objects.")
+                raise ValueError(f"stages.{stage_name}.prior_results must be a list of review result objects.")
             priors.extend(stored)
+
     if ev and "prior_results" in ev and ev["prior_results"] is not None:
         ev_priors = ev["prior_results"]
         if not isinstance(ev_priors, list) or not all(isinstance(x, dict) for x in ev_priors):
             raise ValueError("prior_results must be a list of review result objects.")
         priors.extend(ev_priors)
     return _dedupe_dicts(priors)
+
+
+def _carry_stage_priors(stage_rec, stage_name):
+    if not isinstance(stage_rec, dict):
+        return None
+    stored = stage_rec.get("prior_results")
+    if stored is not None and (not isinstance(stored, list) or not all(isinstance(x, dict) for x in stored)):
+        raise ValueError(f"stages.{stage_name}.prior_results must be a list of review result objects.")
+    carried = list(stored or [])
+    if isinstance(stage_rec.get("review_result"), dict):
+        carried.append(stage_rec["review_result"])
+    return _dedupe_dicts(carried)
 
 
 def _stage5_thread_id(state):
@@ -298,6 +345,9 @@ def _validate_review_stage_record(state, stage_name, identities):
     status = rec.get("status")
     verdict = rec.get("verdict")
     expected_kind = STAGE_REVIEW_KINDS[stage_name]
+    if "prior_results" in rec and rec["prior_results"] is not None:
+        if not isinstance(rec["prior_results"], list) or not all(isinstance(x, dict) for x in rec["prior_results"]):
+            errors.append(f"{stage_name}.prior_results must be a list of review result objects")
 
     # Per-stage non-evaluated statuses
     if stage_name == "design_review":
@@ -374,6 +424,10 @@ def _validate_review_stage_record(state, stage_name, identities):
             return ["design_review requires valid preflight.plan_digest"], None, False
         if rec.get("plan_digest") != expected_plan_digest:
             errors.append("design_review plan_digest does not match preflight.plan_digest")
+        try:
+            priors = _collect_stage_prior_results(state, "design_review")
+        except ValueError as exc:
+            return [str(exc)], None, False
     elif stage_name == "impl_review":
         impl = stages.get("implement")
         if not isinstance(impl, dict) or not _is_nonempty_str(impl.get("candidate_digest")):
@@ -383,6 +437,10 @@ def _validate_review_stage_record(state, stage_name, identities):
             errors.append("impl_review candidate_digest does not match implement.candidate_digest")
         if rec.get("packet_digest") != packet.get("packet_digest"):
             errors.append("impl_review packet_digest does not match review_packet.packet_digest")
+        try:
+            priors = _collect_stage_prior_results(state, "impl_review")
+        except ValueError as exc:
+            return [str(exc)], None, False
     else:  # re_review
         fix = stages.get("fix_reverify")
         if not isinstance(fix, dict) or not _is_nonempty_str(fix.get("candidate_digest")):
@@ -393,7 +451,7 @@ def _validate_review_stage_record(state, stage_name, identities):
         if rec.get("packet_digest") != packet.get("packet_digest"):
             errors.append("re_review packet_digest does not match review_packet.packet_digest")
         try:
-            priors = _collect_stage7_prior_results(state)
+            priors = _collect_stage_prior_results(state, "re_review")
             stage5_tid = _stage5_thread_id(state)
         except ValueError as exc:
             return [str(exc)], None, False
@@ -510,6 +568,8 @@ def advance_stage(state, target_stage, evidence=None):
                 "verification_plan": plan,
             })
 
+        carried_dr_priors = _carry_stage_priors(state["stages"].get("design_review"), "design_review")
+
         state["identities"] = merged_identities
         stage_rec = {
             "status": "passed",
@@ -524,8 +584,11 @@ def advance_stage(state, target_stage, evidence=None):
         if merged_identities["designer_context"] is not None:
             stage_rec["designer_context"] = merged_identities["designer_context"]
         state["stages"]["preflight"] = stage_rec
-        if "design_review" in state["stages"]:
-            state["stages"]["design_review"] = {"status": "stale"}
+        if carried_dr_priors is not None:
+            state["stages"]["design_review"] = {
+                "status": "stale",
+                "prior_results": carried_dr_priors,
+            }
         state["current_stage"] = "preflight"
         state["status"] = "in_progress"
         state["stop_reason"] = None
@@ -546,6 +609,7 @@ def advance_stage(state, target_stage, evidence=None):
         preflight = state["stages"]["preflight"]
         expected_base_sha = preflight["base_sha"]
         expected_plan_digest = preflight["plan_digest"]
+        priors = _collect_stage_prior_results(state, "design_review", ev)
 
         gate = evaluate_review_gate(
             result,
@@ -554,6 +618,7 @@ def advance_stage(state, target_stage, evidence=None):
             author_context=merged_identities["author_context"],
             designer_id=merged_identities["designer_id"],
             designer_context=merged_identities["designer_context"],
+            prior_results=priors if not is_unavail else None,
             expected_review_kind="design",
             expected_base_sha=expected_base_sha if not is_unavail else None,
             expected_plan_digest=expected_plan_digest if not is_unavail else None,
@@ -565,7 +630,10 @@ def advance_stage(state, target_stage, evidence=None):
         )
         if gate["status"] == "STOPPED" and gate["reason"] == "reviewer_unavailable":
             state["identities"] = merged_identities
-            state["stages"]["design_review"] = {"status": "unavailable"}
+            state["stages"]["design_review"] = {
+                "status": "unavailable",
+                "prior_results": priors,
+            }
             return _record_stop(
                 state,
                 "design_review",
@@ -587,6 +655,7 @@ def advance_stage(state, target_stage, evidence=None):
             "reviewer_context": result["reviewer"]["context_id"],
             "plan_digest": expected_plan_digest,
             "verdict": verdict,
+            "prior_results": priors,
             "review_result": copy.deepcopy(result),
             "review_packet": _persistable_packet_evidence(packet),
             "gate_decision": copy.deepcopy(gate),
@@ -674,6 +743,7 @@ def advance_stage(state, target_stage, evidence=None):
         result, packet, is_unavail = _extract_review_evidence("impl_review", ev)
         expected_base_sha = state["stages"]["preflight"]["base_sha"]
         expected_candidate = state["stages"]["implement"]["candidate_digest"]
+        priors = _collect_stage_prior_results(state, "impl_review", ev)
 
         gate = evaluate_review_gate(
             result,
@@ -682,6 +752,7 @@ def advance_stage(state, target_stage, evidence=None):
             author_context=merged_identities["author_context"],
             designer_id=merged_identities["designer_id"],
             designer_context=merged_identities["designer_context"],
+            prior_results=priors if not is_unavail else None,
             expected_review_kind="implementation",
             expected_base_sha=expected_base_sha if not is_unavail else None,
             expected_candidate_digest=expected_candidate if not is_unavail else None,
@@ -693,7 +764,10 @@ def advance_stage(state, target_stage, evidence=None):
         )
         if gate["status"] == "STOPPED" and gate["reason"] == "reviewer_unavailable":
             state["identities"] = merged_identities
-            state["stages"]["impl_review"] = {"status": "unavailable"}
+            state["stages"]["impl_review"] = {
+                "status": "unavailable",
+                "prior_results": priors,
+            }
             return _record_stop(
                 state,
                 "impl_review",
@@ -719,6 +793,7 @@ def advance_stage(state, target_stage, evidence=None):
             "verdict": verdict,
             "blocking_findings": blocking,
             "thread_id": result.get("thread_id"),
+            "prior_results": priors,
             "review_result": copy.deepcopy(result),
             "review_packet": _persistable_packet_evidence(packet),
             "gate_decision": copy.deepcopy(gate),
@@ -764,6 +839,8 @@ def advance_stage(state, target_stage, evidence=None):
         if verif.get("candidate_digest") != new_digest:
             raise ValueError("Stage 6 (fix_reverify) verification must match new candidate_digest.")
 
+        carried_re_priors = _carry_stage_priors(state["stages"].get("re_review"), "re_review")
+
         state["identities"] = merged_identities
         state["stages"]["fix_reverify"] = {
             "status": "passed",
@@ -772,14 +849,10 @@ def advance_stage(state, target_stage, evidence=None):
             "verification": verif,
         }
         # Invalidate any prior re_review approval while retaining prior review results for stall detection
-        prev_re = state["stages"].get("re_review")
-        if isinstance(prev_re, dict):
-            carried = list(prev_re.get("prior_results", []))
-            if isinstance(prev_re.get("review_result"), dict):
-                carried.append(prev_re["review_result"])
+        if carried_re_priors is not None:
             state["stages"]["re_review"] = {
                 "status": "stale",
-                "prior_results": _dedupe_dicts(carried),
+                "prior_results": carried_re_priors,
             }
         state["current_stage"] = "fix_reverify"
         state["status"] = "in_progress"
@@ -800,7 +873,7 @@ def advance_stage(state, target_stage, evidence=None):
         result, packet, is_unavail = _extract_review_evidence("re_review", ev)
         expected_base_sha = state["stages"]["preflight"]["base_sha"]
         expected_candidate = state["stages"]["fix_reverify"]["candidate_digest"]
-        priors = _collect_stage7_prior_results(state, ev)
+        priors = _collect_stage_prior_results(state, "re_review", ev)
         expected_thread_id = _resolve_stage7_expected_thread_id(state, ev) if not is_unavail else None
 
         gate = evaluate_review_gate(

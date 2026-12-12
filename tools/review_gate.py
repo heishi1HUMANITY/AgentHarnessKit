@@ -29,6 +29,14 @@ def _norm_str(value):
     return value.strip() if _is_nonempty_str(value) else None
 
 
+def _norm_opt_identity(value, field_name):
+    if value is None:
+        return None
+    if not _is_nonempty_str(value):
+        raise ValueError(f"{field_name} must be a non-empty string when provided.")
+    return value.strip()
+
+
 def _canonical_digest(obj):
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -108,7 +116,7 @@ def validate_review_result(result):
 
         if disp == "approved":
             open_blocking = [
-                f["id"]
+                f["id"].strip() if _is_nonempty_str(f.get("id")) else "<missing-id>"
                 for f in findings
                 if isinstance(f, dict) and f.get("status") == "open" and f.get("severity") in BLOCKING_SEVERITIES
             ]
@@ -142,6 +150,10 @@ def evaluate_review_gate(
         raise ValueError(f"Unsupported expected_review_kind: {expected_review_kind}")
     if repo_root is None and (base_ref is not None or plan_text is not None or checks is not None):
         raise ValueError("base_ref, plan_text, and checks require repo_root for live packet freshness verification.")
+    norm_author_id = _norm_opt_identity(author_id, "author_id")
+    norm_author_ctx = _norm_opt_identity(author_context, "author_context")
+    norm_designer_id = _norm_opt_identity(designer_id, "designer_id")
+    norm_designer_ctx = _norm_opt_identity(designer_context, "designer_context")
 
     val = validate_review_result(result)
     if not val["valid"]:
@@ -229,13 +241,13 @@ def evaluate_review_gate(
     # Independence from author/designer across design, implementation, and re-review
     rev_id = _norm_str(reviewer["id"])
     rev_ctx = _norm_str(reviewer["context_id"])
-    if _norm_str(author_id) and rev_id == _norm_str(author_id):
+    if norm_author_id and rev_id == norm_author_id:
         return {"status": "BLOCKED", "reason": "reviewer_same_as_author", "passed": False}
-    if _norm_str(author_context) and rev_ctx == _norm_str(author_context):
+    if norm_author_ctx and rev_ctx == norm_author_ctx:
         return {"status": "BLOCKED", "reason": "reviewer_context_same_as_author", "passed": False}
-    if _norm_str(designer_id) and rev_id == _norm_str(designer_id):
+    if norm_designer_id and rev_id == norm_designer_id:
         return {"status": "BLOCKED", "reason": "reviewer_same_as_designer", "passed": False}
-    if _norm_str(designer_context) and rev_ctx == _norm_str(designer_context):
+    if norm_designer_ctx and rev_ctx == norm_designer_ctx:
         return {"status": "BLOCKED", "reason": "reviewer_context_same_as_designer", "passed": False}
 
     if kind == "re-review" and expected_thread_id is not None:
@@ -299,9 +311,14 @@ def evaluate_review_gate(
         for prev in prior_results:
             if not isinstance(prev, dict):
                 continue
-            for pf in prev.get("findings", []):
+            prev_findings = prev.get("findings")
+            if not isinstance(prev_findings, list):
+                continue
+            for pf in prev_findings:
                 if isinstance(pf, dict) and pf.get("status") == "open" and pf.get("severity") in BLOCKING_SEVERITIES:
-                    prior_fps.add(pf.get("fingerprint"))
+                    fp = pf.get("fingerprint")
+                    if _is_nonempty_str(fp):
+                        prior_fps.add(fp)
         stalled = sorted(open_blocking_fps & prior_fps)
         if stalled:
             return {

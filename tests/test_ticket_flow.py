@@ -990,6 +990,99 @@ class WorkflowContractTests(unittest.TestCase):
         tampered_tid["stages"]["re_review"]["review_result"]["thread_id"] = "hijacked-thread"
         self.assertFalse(validate_run_state(tampered_tid)["valid"])
 
+        # 7. I3b: clearing or contradicting stage-recorded identities vs state["identities"] fails validation & advance
+        for mutate_id in (
+            lambda s: s["identities"].__setitem__("designer_context", None),
+            lambda s: s["identities"].__setitem__("designer_context", "ctx-spoofed"),
+            lambda s: s["identities"].__setitem__("author_context", None),
+            lambda s: s["identities"].__setitem__("author_context", "ctx-spoofed"),
+            lambda s: s["stages"]["preflight"].__setitem__("designer_id", "other-designer"),
+            lambda s: s["stages"]["implement"].__setitem__("author_id", "   "),
+        ):
+            bad_id = json.loads(json.dumps(st))
+            mutate_id(bad_id)
+            self.assertFalse(validate_run_state(bad_id)["valid"])
+            with self.assertRaises(ValueError):
+                resume_run(bad_id)
+
+        # 8. I1: Stage 3 carries prior_results across preflight stale & unavailable stops, blocks stalls, and validates on reload
+        st_d = init_run([13], authorization="merge", designer_id="d1", designer_context="ctx-d1")
+        advance_stage(st_d, "select", {"eligible": True})
+        advance_stage(st_d, "preflight", {
+            "base_sha": "abc123",
+            "acceptance_criteria": ["AC1"],
+            "baseline_checks": {"status": "PASS"},
+            "verification_plan": "Plan v1",
+        })
+        pd1 = st_d["stages"]["preflight"]["plan_digest"]
+        d_f1 = _wf_finding(fid="D1", fp="fp-design-gap", severity="major", status="open")
+        d_r1 = _wf_result(
+            kind="design", disp="changes_requested", reviewer_id="rev-d", reviewer_context="ctx-rev-d",
+            base_sha="abc123", plan_digest=pd1, pkt="dp1", findings=[d_f1],
+        )
+        advance_stage(st_d, "design_review", {
+            "review_result": d_r1,
+            "review_packet": _wf_packet(kind="design", base_sha="abc123", plan_sha=pd1, pkt="dp1"),
+        })
+        self.assertTrue(validate_run_state(st_d)["valid"])
+        advance_stage(st_d, "preflight", {
+            "base_sha": "abc123",
+            "acceptance_criteria": ["AC1"],
+            "baseline_checks": {"status": "PASS"},
+            "verification_plan": "Plan v2",
+        })
+        self.assertEqual(st_d["stages"]["design_review"]["status"], "stale")
+        self.assertEqual(len(st_d["stages"]["design_review"]["prior_results"]), 1)
+        advance_stage(st_d, "design_review", {"reviewer_status": "unavailable"})
+        self.assertEqual(len(st_d["stages"]["design_review"]["prior_results"]), 1)
+        pd2 = st_d["stages"]["preflight"]["plan_digest"]
+        dpkt2 = _wf_packet(kind="design", base_sha="abc123", plan_sha=pd2, pkt="dp2")
+        d_r2_stalled = _wf_result(
+            kind="design", disp="changes_requested", reviewer_id="rev-d", reviewer_context="ctx-rev-d",
+            base_sha="abc123", plan_digest=pd2, pkt="dp2", findings=[d_f1],
+        )
+        with self.assertRaises(ValueError) as ctx_stall:
+            advance_stage(st_d, "design_review", {"review_result": d_r2_stalled, "review_packet": dpkt2})
+        self.assertIn("ESCALATE_STALLED_FINDING", str(ctx_stall.exception))
+
+        # Tampering the stalled Stage 3 result into persisted state fails reload validation
+        tampered_stall = json.loads(json.dumps(st_d))
+        tampered_stall["stages"]["design_review"] = {
+            "status": "changes_requested",
+            "reviewer_type": "independent",
+            "plan_digest": pd2,
+            "verdict": "changes_requested",
+            "prior_results": [d_r1],
+            "review_result": d_r2_stalled,
+            "review_packet": dpkt2,
+        }
+        self.assertFalse(validate_run_state(tampered_stall)["valid"])
+
+        # Resolving D1 approves Stage 3 and validates cleanly on reload
+        d_r2_ok = _wf_result(
+            kind="design", disp="approved", reviewer_id="rev-d", reviewer_context="ctx-rev-d",
+            base_sha="abc123", plan_digest=pd2, pkt="dp2",
+            findings=[_wf_finding(fid="D1", fp="fp-design-gap", severity="major", status="resolved")],
+        )
+        advance_stage(st_d, "design_review", {"review_result": d_r2_ok, "review_packet": dpkt2})
+        self.assertTrue(validate_run_state(st_d)["valid"])
+
+        # Stage 5 forwards explicit prior_results and persists them across unavailable stop
+        st_i5 = self._to_stage4(authorization="merge", run_id="run-i5-prior")
+        prior_i5 = _wf_result(
+            kind="implementation", disp="changes_requested", base_sha="abc123",
+            cand="cand-v0", pkt="pkt-v0", chk="chk-v0", findings=[_wf_finding(status="open")],
+        )
+        advance_stage(st_i5, "impl_review", {"reviewer_status": "unavailable", "prior_results": [prior_i5]})
+        self.assertEqual(len(st_i5["stages"]["impl_review"]["prior_results"]), 1)
+        stalled_i5 = _wf_result(
+            kind="implementation", disp="changes_requested", base_sha="abc123",
+            cand="cand-v1", pkt="pkt-v1", chk="chk-v1", findings=[_wf_finding(status="open")],
+        )
+        with self.assertRaises(ValueError) as ctx_i5:
+            advance_stage(st_i5, "impl_review", {"review_result": stalled_i5, "review_packet": i_pkt})
+        self.assertIn("ESCALATE_STALLED_FINDING", str(ctx_i5.exception))
+
 
 class ReviewPacketAndCLITests(unittest.TestCase):
     def _make_repo(self):
@@ -1129,7 +1222,7 @@ class ReviewPacketAndCLITests(unittest.TestCase):
         )
         self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "preflight")
 
-        # 2. Stage 3 reviewer_unavailable stop (both exit 2) and clean recovery
+        # 2. Stage 3 reviewer_unavailable stop (both exit 2), changes_requested -> preflight -> stall parity -> approval
         unavail_d = write_json("design-unavail.json", {"version": 1, "review_kind": "design", "reviewer_status": "unavailable"})
         rv_unavail = json.loads(invoke_cli("review", "validate", "--result", unavail_d, "--packet", dpkt_path, code=2).stdout)
         self.assertEqual(rv_unavail["reason"], "reviewer_unavailable")
@@ -1139,18 +1232,69 @@ class ReviewPacketAndCLITests(unittest.TestCase):
         self.assertEqual(adv_unavail["stop_reason"], "reviewer_unavailable")
         self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
 
+        # I1 CLI parity at Stage 3: changes_requested -> preflight v2 -> repeated open major finding escalates on BOTH CLIs
+        d_f1 = _wf_finding(fid="D1", fp="fp-design-cli-stall", severity="major", status="open")
+        cr_design = write_json("design-cr-r1.json", _wf_result(
+            kind="design", disp="changes_requested", reviewer_id="rev-design", reviewer_context="ctx-rev-design",
+            base_sha=dpkt["base_sha"], plan_digest=dpkt["plan_sha256"], pkt=dpkt["packet_digest"],
+            findings=[d_f1],
+        ))
+        self.assertEqual(
+            json.loads(invoke_cli("review", "validate", "--result", cr_design, "--packet", dpkt_path, code=1).stdout)["status"],
+            "CHANGES_REQUESTED",
+        )
+        invoke_cli("run", "advance", "--state", state_path, "--stage", "design_review", "--result", cr_design, "--packet", dpkt_path)
+        self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
+
+        plan_file.write_text("# Plan v2\nRun unittest and verify_kit.\n", encoding="utf-8")
+        dpkt2_path = work / "design-packet-r2.json"
+        invoke_cli(
+            "packet", "--repo-root", repo, "--issue", "38", "--base", "main",
+            "--kind", "design", "--criteria", "AC1", "--plan", plan_file, "--out", dpkt2_path,
+        )
+        dpkt2 = json.loads(dpkt2_path.read_text(encoding="utf-8"))
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "preflight",
+            "--evidence", write_json("ev-preflight-r2.json", {
+                "base_sha": base_sha,
+                "acceptance_criteria": ["AC1"],
+                "baseline_checks": {"status": "PASS"},
+                "verification_plan": "Run unittest and verify_kit",
+                "plan_digest": dpkt2["plan_sha256"],
+            }),
+        )
+        stalled_design = write_json("design-stalled-r2.json", _wf_result(
+            kind="design", disp="changes_requested", reviewer_id="rev-design", reviewer_context="ctx-rev-design",
+            base_sha=dpkt2["base_sha"], plan_digest=dpkt2["plan_sha256"], pkt=dpkt2["packet_digest"],
+            findings=[d_f1],
+        ))
+        rv_d_stall = json.loads(invoke_cli(
+            "review", "validate", "--result", stalled_design, "--packet", dpkt2_path, "--prior", cr_design, code=1,
+        ).stdout)
+        self.assertEqual(rv_d_stall["status"], "ESCALATE_STALLED_FINDING")
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "design_review",
+            "--result", stalled_design, "--packet", dpkt2_path, "--prior", cr_design, code=1,
+        )
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "design_review",
+            "--result", stalled_design, "--packet", dpkt2_path, code=1,
+        )
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "preflight")
+
         ok_design = write_json("design-ok.json", _wf_result(
             kind="design", reviewer_id="rev-design", reviewer_context="ctx-rev-design",
-            base_sha=dpkt["base_sha"], plan_digest=dpkt["plan_sha256"], pkt=dpkt["packet_digest"],
+            base_sha=dpkt2["base_sha"], plan_digest=dpkt2["plan_sha256"], pkt=dpkt2["packet_digest"],
+            findings=[_wf_finding(fid="D1", fp="fp-design-cli-stall", severity="major", status="resolved")],
         ))
         self.assertTrue(json.loads(invoke_cli(
-            "review", "validate", "--result", ok_design, "--packet", dpkt_path,
+            "review", "validate", "--result", ok_design, "--packet", dpkt2_path, "--prior", cr_design,
             "--designer-id", "designer-1", "--designer-context", "ctx-designer-1",
             "--repo-root", repo, "--base", "main", "--plan", plan_file,
         ).stdout)["passed"])
         invoke_cli(
             "run", "advance", "--state", state_path, "--stage", "design_review",
-            "--result", ok_design, "--packet", dpkt_path,
+            "--result", ok_design, "--packet", dpkt2_path,
             "--repo-root", repo, "--base", "main", "--plan", plan_file,
         )
         self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
@@ -1254,9 +1398,30 @@ class ReviewPacketAndCLITests(unittest.TestCase):
             t_val = json.loads(invoke_cli("run", "validate", "--state", tampered_path, code=1).stdout)
             self.assertFalse(t_val["valid"])
 
-        # 4. Orphan --base without --repo-root fails fast on both CLIs; live stale packet rejected on both CLIs
+        # 4. Orphan --base without --repo-root, blank identity args, Stage 5 --prior stall, and live stale packet parity
         invoke_cli("review", "validate", "--result", fresh_ok_impl, "--packet", ipkt_path, "--base", "main", code=1)
         invoke_cli("run", "advance", "--state", state_path, "--stage", "impl_review", "--result", fresh_ok_impl, "--packet", ipkt_path, "--base", "main", code=1)
+        invoke_cli("review", "validate", "--result", fresh_ok_impl, "--packet", ipkt_path, "--designer-context", "   ", code=1)
+        invoke_cli("run", "advance", "--state", state_path, "--stage", "impl_review", "--result", fresh_ok_impl, "--packet", ipkt_path, "--designer-context", "   ", code=1)
+        prior_i5_path = write_json("impl-prior-stall.json", _wf_result(
+            kind="implementation", disp="changes_requested", reviewer_id="rev-impl", reviewer_context="ctx-rev-impl",
+            base_sha=ipkt["base_sha"], cand="prev-cand", pkt="prev-pkt", chk=ipkt["checks_digest"],
+            findings=[_wf_finding(status="open")],
+        ))
+        cr_i5_stall = write_json("impl-cr-stall.json", _wf_result(
+            kind="implementation", disp="changes_requested", reviewer_id="rev-impl", reviewer_context="ctx-rev-impl",
+            base_sha=ipkt["base_sha"], cand=ipkt["candidate_digest"], pkt=ipkt["packet_digest"], chk=ipkt["checks_digest"],
+            findings=[_wf_finding(status="open")],
+        ))
+        self.assertEqual(
+            json.loads(invoke_cli("review", "validate", "--result", cr_i5_stall, "--packet", ipkt_path, "--prior", prior_i5_path, code=1).stdout)["status"],
+            "ESCALATE_STALLED_FINDING",
+        )
+        invoke_cli(
+            "run", "advance", "--state", state_path, "--stage", "impl_review",
+            "--result", cr_i5_stall, "--packet", ipkt_path, "--prior", prior_i5_path, code=1,
+        )
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["current_stage"], "implement")
         (repo / "app.py").write_text("def hello():\n    return 'dirty'\n", encoding="utf-8")
         rv_stale = json.loads(invoke_cli(
             "review", "validate", "--result", fresh_ok_impl, "--packet", ipkt_path,

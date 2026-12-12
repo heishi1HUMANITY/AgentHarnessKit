@@ -375,3 +375,43 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertFalse(stale_out["passed"])
         self.assertEqual(stale_out["reason"], "stale_packet")
+
+    def test_malformed_open_blocking_finding_and_blank_identity_args(self):
+        pkt = _packet(kind="implementation")
+
+        # I2: missing or non-string finding id with disposition=='approved' returns valid=False / BLOCKED (no crash)
+        for bad_finding in (
+            {"severity": "major", "status": "open"},
+            {"id": 42, "severity": "blocker", "status": "open"},
+            {"id": "   ", "severity": "major", "status": "open"},
+        ):
+            bad_res = _result(kind="implementation", disp="approved", findings=[bad_finding])
+            val = validate_review_result(bad_res)
+            self.assertFalse(val["valid"])
+            self.assertTrue(any("<missing-id>" in e for e in val["errors"]))
+            gate = evaluate_review_gate(bad_res, pkt)
+            self.assertFalse(gate["passed"])
+            self.assertEqual(gate["reason"], "invalid_review_result")
+
+        out_dir = Path(mkdtemp(prefix="kit-revgate-i2i3-"))
+        self.addCleanup(_rmtree_readonly, out_dir)
+        pkt_path = out_dir / "pkt.json"
+        bad_res_path = out_dir / "bad_res.json"
+        ok_res_path = out_dir / "ok_res.json"
+        pkt_path.write_text(json.dumps(pkt), encoding="utf-8")
+        bad_res_path.write_text(
+            json.dumps(_result(kind="implementation", disp="approved", findings=[{"severity": "major", "status": "open"}])),
+            encoding="utf-8",
+        )
+        ok_res_path.write_text(json.dumps(_result(kind="implementation")), encoding="utf-8")
+        cli_bad = json.loads(invoke_cli("review", "validate", "--result", bad_res_path, "--packet", pkt_path, code=1).stdout)
+        self.assertEqual(cli_bad["reason"], "invalid_review_result")
+
+        # I3a: non-None blank or non-string identity arguments raise ValueError / CLI exit 1 consistently
+        ok_res = _result(kind="implementation")
+        for kw in ("author_id", "author_context", "designer_id", "designer_context"):
+            for bad_val in ("", "   ", 123):
+                with self.assertRaises(ValueError):
+                    evaluate_review_gate(ok_res, pkt, **{kw: bad_val})
+        for flag in ("--author-id", "--author-context", "--designer-id", "--designer-context"):
+            invoke_cli("review", "validate", "--result", ok_res_path, "--packet", pkt_path, flag, "   ", code=1)
