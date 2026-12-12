@@ -32,6 +32,7 @@ from tools.delivery import (  # noqa: E402
     safe_post_merge_cleanup,
 )
 from tools.review_gate import (  # noqa: E402
+    bind_review_approval_to_head,
     evaluate_review_gate,
     run_verification_loop,
 )
@@ -431,6 +432,21 @@ def cmd_review(args):
         else:
             print(rendered)
         return 0 if receipt["status"] == "PASS" else 1
+    if args.review_action == "bind-head":
+        approval = json.loads(Path(args.approval).read_text(encoding="utf-8"))
+        bound = bind_review_approval_to_head(
+            repo_root=args.repo_root,
+            review_approval=approval,
+            head_sha=args.head,
+        )
+        rendered = json.dumps(bound, indent=2, ensure_ascii=False)
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(rendered + "\n", encoding="utf-8")
+        else:
+            print(rendered)
+        return 0
     raise ValueError(f"Unknown review action: {args.review_action}")
 
 
@@ -592,6 +608,12 @@ def build_parser():
     p_rver.add_argument("--repo-root", type=Path, default=Path.cwd())
     p_rver.add_argument("--base", default="main")
     p_rver.add_argument("--out", type=Path)
+
+    p_rbh = rev_sub.add_parser("bind-head")
+    p_rbh.add_argument("--approval", type=Path, required=True)
+    p_rbh.add_argument("--repo-root", type=Path, default=Path.cwd())
+    p_rbh.add_argument("--head", required=True)
+    p_rbh.add_argument("--out", type=Path)
 
     p_del = sub.add_parser("deliver", help="Git preflight, PR body rendering, and safe post-merge cleanup")
     del_sub = p_del.add_subparsers(dest="deliver_action", required=True)

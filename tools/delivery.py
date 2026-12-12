@@ -8,6 +8,19 @@ import re
 import subprocess
 
 from tools.board import sync_board_status
+from tools.review_gate import (
+    bind_review_approval_to_head,
+    validate_delivery_review_binding,
+    validate_delivery_verification,
+)
+
+
+class HeadShaMismatchError(ValueError):
+    """Raised when a PR head SHA or mergeable state changes before or during merge."""
+
+
+def _is_nonempty_str(value):
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _git(repo_root, *args, check=True):
@@ -206,7 +219,12 @@ def wait_for_required_ci(ci_reader, pr_number, expected_head_sha, required_check
         if any(s in ("FAIL", "FAILURE", "ERROR") for s in relevant):
             return {"status": "FAIL", "head_sha": expected_head_sha, "next_stage": "fix_reverify"}
         if all(s in ("PASS", "SUCCESS", "NEUTRAL", "SKIPPED") for s in relevant):
-            return {"status": "PASS", "head_sha": expected_head_sha, "polls": attempt}
+            return {
+                "status": "PASS",
+                "head_sha": expected_head_sha,
+                "polls": attempt,
+                "passed_checks": sorted(req or by_name.keys()),
+            }
 
     return {
         "status": "PENDING",
@@ -227,23 +245,90 @@ def execute_authorized_merge(
     board_config=None,
     board_adapter=None,
     actor="agent",
+    verification=None,
+    repo_root=None,
+    required_checks=None,
 ):
-    """Merge an authorized, reviewed, CI-passing PR, confirm closure, and sync board Done."""
+    """Merge an authorized, head-bound, verified, CI-passing PR, confirm closure, and sync board Done."""
     if authorization != "merge":
         return {"status": "BLOCKED", "reason": "merge_authority_required", "merged": False}
-    if not review_approval or not review_approval.get("passed"):
-        return {"status": "BLOCKED", "reason": "review_approval_required", "merged": False}
-    if review_approval.get("head_sha") and review_approval["head_sha"] != expected_head_sha:
-        return {"status": "BLOCKED", "reason": "review_head_sha_mismatch", "merged": False}
-    if not ci_result or ci_result.get("status") != "PASS":
-        return {"status": "BLOCKED", "reason": f"ci_not_passing:{ci_result.get('status') if ci_result else 'MISSING'}", "merged": False}
+    if not _is_nonempty_str(expected_head_sha):
+        return {"status": "BLOCKED", "reason": "expected_head_sha_required", "merged": False}
+    if not isinstance(issue_ids, (list, tuple)) or not issue_ids:
+        return {"status": "BLOCKED", "reason": "issue_ids_required", "merged": False}
+
+    rev_check = validate_delivery_review_binding(review_approval, expected_head_sha, repo_root=repo_root)
+    if not rev_check["valid"]:
+        return {
+            "status": "BLOCKED",
+            "reason": rev_check["reason"],
+            "errors": rev_check["errors"],
+            "merged": False,
+        }
+
+    verif_check = validate_delivery_verification(verification, review_approval, expected_head_sha)
+    if not verif_check["valid"]:
+        return {
+            "status": "BLOCKED",
+            "reason": verif_check["reason"],
+            "errors": verif_check["errors"],
+            "merged": False,
+        }
+
+    if not isinstance(ci_result, dict) or ci_result.get("status") != "PASS":
+        ci_status = ci_result.get("status") if isinstance(ci_result, dict) else "MISSING"
+        return {"status": "BLOCKED", "reason": f"ci_not_passing:{ci_status}", "merged": False}
     if ci_result.get("head_sha") != expected_head_sha:
         return {"status": "BLOCKED", "reason": "ci_head_sha_mismatch", "merged": False}
+    if required_checks:
+        req_set = set(required_checks)
+        passed_raw = ci_result.get("passed_checks")
+        passed_set = set(passed_raw) if isinstance(passed_raw, (list, tuple, set)) else set()
+        if not req_set.issubset(passed_set):
+            return {
+                "status": "BLOCKED",
+                "reason": "missing_required_ci_checks",
+                "missing": sorted(req_set - passed_set),
+                "merged": False,
+            }
 
-    tracker_adapter.merge_pr(pr_number, expected_head_sha)
+    pre_pr = tracker_adapter.get_pr(pr_number)
+    if not isinstance(pre_pr, dict):
+        return {"status": "BLOCKED", "reason": "pr_not_found", "merged": False}
+    if pre_pr.get("state") != "OPEN":
+        return {"status": "BLOCKED", "reason": f"pr_not_open:{pre_pr.get('state')}", "merged": False}
+    if not _is_nonempty_str(pre_pr.get("head_sha")):
+        return {"status": "BLOCKED", "reason": "pr_head_sha_missing", "merged": False}
+    if pre_pr.get("head_sha") != expected_head_sha:
+        return {
+            "status": "BLOCKED",
+            "reason": "pr_head_sha_mismatch",
+            "expected_head_sha": expected_head_sha,
+            "actual_head_sha": pre_pr.get("head_sha"),
+            "merged": False,
+        }
+
+    try:
+        tracker_adapter.merge_pr(pr_number, expected_head_sha)
+    except HeadShaMismatchError as exc:
+        return {
+            "status": "BLOCKED",
+            "reason": "head_changed_during_merge",
+            "detail": str(exc),
+            "merged": False,
+        }
+
     pr_state = tracker_adapter.get_pr(pr_number)
-    if not pr_state or pr_state.get("state") != "MERGED":
+    if not isinstance(pr_state, dict) or pr_state.get("state") != "MERGED":
         return {"status": "INCOMPLETE", "reason": "merge_not_confirmed", "merged": False}
+    if not _is_nonempty_str(pr_state.get("head_sha")) or pr_state.get("head_sha") != expected_head_sha:
+        return {
+            "status": "INCOMPLETE",
+            "reason": "merge_head_sha_mismatch",
+            "expected_head_sha": expected_head_sha,
+            "actual_head_sha": pr_state.get("head_sha"),
+            "merged": True,
+        }
 
     closed_all = True
     unclosed = []
@@ -281,11 +366,27 @@ def execute_authorized_merge(
         "issues_closed": True,
         "pr_number": pr_number,
         "head_sha": expected_head_sha,
+        "reviewed_head_sha": review_approval["reviewed_head_sha"],
+        "reviewer_id": review_approval["reviewer_id"],
+        "reviewer_context": review_approval["reviewer_context"],
+        "review_kind": review_approval["review_kind"],
+        "candidate_digest": review_approval["candidate_digest"],
+        "packet_digest": review_approval["packet_digest"],
+        "checks_digest": review_approval["checks_digest"],
+        "head_binding": copy.deepcopy(review_approval["head_binding"]),
         "board_status": board_status,
     }
 
 
-def safe_post_merge_cleanup(repo_root, base_ref, branch, owned_branches, remote="origin", apply=False):
+def safe_post_merge_cleanup(
+    repo_root,
+    base_ref,
+    branch,
+    owned_branches,
+    remote="origin",
+    apply=False,
+    merge_result=None,
+):
     """Safely ff-sync base_ref and delete only clean, merged, owned branches."""
     root = Path(repo_root).resolve(strict=True)
     deleted = []
@@ -296,6 +397,20 @@ def safe_post_merge_cleanup(repo_root, base_ref, branch, owned_branches, remote=
             "deleted_branches": deleted,
             "skipped": [{"target": branch, "reason": "preview_only"}],
         }
+
+    if merge_result is not None:
+        merge_ok = (
+            isinstance(merge_result, dict)
+            and merge_result.get("status") == "MERGED_AND_CLOSED"
+            and merge_result.get("merge_confirmed") is True
+            and merge_result.get("issues_closed") is True
+        )
+        if not merge_ok:
+            return {
+                "base_synced": False,
+                "deleted_branches": deleted,
+                "skipped": [{"target": branch, "reason": "merge_not_confirmed"}],
+            }
 
     dirty = _git(root, "status", "--porcelain").stdout.strip()
     if dirty:
@@ -328,11 +443,12 @@ def safe_post_merge_cleanup(repo_root, base_ref, branch, owned_branches, remote=
 class FakeDeliveryAdapter:
     """Isolated in-memory PR/issue tracker for testing delivery and retry invariants."""
 
-    def __init__(self, issues=None, prs=None):
+    def __init__(self, issues=None, prs=None, on_before_merge=None):
         self.issues = {int(k): copy.deepcopy(v) for k, v in (issues or {}).items()}
         self.prs = {int(k): copy.deepcopy(v) for k, v in (prs or {}).items()}
         self._next_pr = max(self.prs.keys(), default=0) + 1
         self.mutation_log = []
+        self.on_before_merge = on_before_merge
 
     def find_open_pr(self, branch):
         for num in sorted(self.prs):
@@ -358,11 +474,36 @@ class FakeDeliveryAdapter:
         self.mutation_log.append(("create_pr", num))
         return copy.deepcopy(pr)
 
+    def advance_pr_head(self, pr_number, new_head_sha):
+        """Advance an OPEN PR to new_head_sha in memory (simulating a push)."""
+        if not _is_nonempty_str(new_head_sha):
+            raise ValueError("new_head_sha must be a non-empty string.")
+        pr = self.prs.get(int(pr_number))
+        if not pr:
+            raise ValueError(f"PR #{pr_number} not found.")
+        if pr.get("state") != "OPEN":
+            raise ValueError(f"Cannot advance non-OPEN PR #{pr_number} (state={pr.get('state')!r}).")
+        pr["head_sha"] = new_head_sha
+        return copy.deepcopy(pr)
+
     def merge_pr(self, pr_number, expected_head_sha):
-        pr = self.prs[int(pr_number)]
-        if pr["head_sha"] != expected_head_sha:
-            raise ValueError("head_sha changed before merge")
+        if not _is_nonempty_str(expected_head_sha):
+            raise ValueError("expected_head_sha must be a non-empty string.")
+        if self.on_before_merge is not None:
+            hook = self.on_before_merge
+            self.on_before_merge = None
+            hook(self, int(pr_number), expected_head_sha)
+        pr = self.prs.get(int(pr_number))
+        if not pr:
+            raise HeadShaMismatchError(f"PR #{pr_number} not found.")
+        if pr.get("state") != "OPEN":
+            raise HeadShaMismatchError(f"PR #{pr_number} is not OPEN (state={pr.get('state')!r}).")
+        if pr.get("head_sha") != expected_head_sha:
+            raise HeadShaMismatchError(
+                f"PR #{pr_number} head_sha changed before merge: current={pr.get('head_sha')!r}, expected={expected_head_sha!r}"
+            )
         pr["state"] = "MERGED"
+        pr["merged_head_sha"] = expected_head_sha
         self.mutation_log.append(("merge_pr", int(pr_number)))
         for match in re.findall(r"Closes #(\d+)", pr.get("body", "")):
             iid = int(match)
@@ -410,13 +551,49 @@ class GitHubDeliveryAdapter:
         return {"number": pr["number"], "url": pr["url"], "head_sha": pr["headRefOid"]}
 
     def merge_pr(self, pr_number, expected_head_sha):
-        self._gh([
-            "pr", "merge", str(pr_number), "--repo", self.repo, "--merge",
-            "--match-head-commit", expected_head_sha, "--delete-branch",
-        ])
+        if not _is_nonempty_str(expected_head_sha):
+            raise ValueError("expected_head_sha must be a non-empty string.")
+        current = self.get_pr(pr_number)
+        if not isinstance(current, dict) or current.get("state") != "OPEN":
+            state_val = current.get("state") if isinstance(current, dict) else None
+            raise HeadShaMismatchError(f"PR #{pr_number} is not OPEN at merge time (state={state_val!r}).")
+        if current.get("head_sha") != expected_head_sha:
+            raise HeadShaMismatchError(
+                f"PR #{pr_number} head changed before merge: current={current.get('head_sha')!r}, expected={expected_head_sha!r}."
+            )
+        try:
+            self._gh([
+                "pr", "merge", str(pr_number), "--repo", self.repo, "--merge",
+                "--match-head-commit", expected_head_sha, "--delete-branch",
+            ])
+        except RuntimeError as exc:
+            msg = str(exc)
+            lowered = msg.lower()
+            if any(
+                token in lowered
+                for token in (
+                    "head branch was modified",
+                    "match-head-commit",
+                    "expected head",
+                    "does not match",
+                    "head commit",
+                    "was modified",
+                    "409",
+                )
+            ):
+                raise HeadShaMismatchError(msg) from exc
+            raise
 
     def get_pr(self, pr_number):
-        return json.loads(self._gh(["pr", "view", str(pr_number), "--repo", self.repo, "--json", "number,state,url"]))
+        raw = json.loads(
+            self._gh(["pr", "view", str(pr_number), "--repo", self.repo, "--json", "number,state,url,headRefOid"])
+        )
+        return {
+            "number": raw.get("number"),
+            "state": raw.get("state"),
+            "url": raw.get("url"),
+            "head_sha": raw.get("headRefOid"),
+        }
 
     def get_issue(self, issue_id):
         return json.loads(self._gh(["issue", "view", str(issue_id), "--repo", self.repo, "--json", "number,state"]))

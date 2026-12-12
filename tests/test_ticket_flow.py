@@ -15,6 +15,13 @@ from tools.backlog import (
     select_next,
     select_wave,
 )
+from tools.delivery import (
+    FakeDeliveryAdapter,
+    execute_authorized_merge,
+    prepare_or_open_pr,
+    wait_for_required_ci,
+)
+from tools.review_gate import bind_review_approval_to_head, evaluate_review_gate
 from tools.review_packet import generate_review_packet, verify_packet_freshness
 from tools.workflow import advance_stage, init_run, resume_run, validate_run_state
 
@@ -319,7 +326,16 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(analyze_backlog(err_snap)["status"], "INCOMPLETE_DATA")
 
 
-def _wf_packet(kind="implementation", base_sha="abc123", plan_sha="plan-1", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"):
+def _wf_packet(
+    kind="implementation",
+    base_sha="abc123",
+    plan_sha="plan-1",
+    cand="cand-v1",
+    pkt="pkt-v1",
+    chk="chk-v1",
+    head_sha="head-1",
+    working_tree_dirty=False,
+):
     packet = {
         "version": 1,
         "kind": kind,
@@ -330,6 +346,9 @@ def _wf_packet(kind="implementation", base_sha="abc123", plan_sha="plan-1", cand
         "checks_digest": chk,
         "implementer_verdict_excluded": kind != "re-review",
     }
+    if kind != "design":
+        packet["head_sha"] = head_sha
+        packet["working_tree_dirty"] = working_tree_dirty
     return packet
 
 
@@ -476,7 +495,7 @@ class WorkflowContractTests(unittest.TestCase):
             "candidate_digest": "cand-v2",
             "verification": {"status": "PASS", "candidate_digest": "cand-v2"},
         })
-        re_pkt = _wf_packet(kind="re-review", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2")
+        re_pkt = _wf_packet(kind="re-review", base_sha="abc123", cand="cand-v2", pkt="pkt-v2", chk="chk-v2", head_sha="head-2")
         re_res = _wf_result(
             kind="re-review",
             disp="approved",
@@ -519,7 +538,7 @@ class WorkflowContractTests(unittest.TestCase):
 
         # Self-review blocked at Stage 5
         st2 = self._to_stage4(authorization="merge")
-        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1", head_sha="h1")
         self_res = _wf_result(
             kind="implementation",
             reviewer_kind="self",
@@ -587,7 +606,7 @@ class WorkflowContractTests(unittest.TestCase):
         st_impl = self._to_stage4(authorization="implement")
         advance_stage(st_impl, "impl_review", {
             "review_result": _wf_result(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"),
-            "review_packet": _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1"),
+            "review_packet": _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1", head_sha="h7"),
         })
         advance_stage(st_impl, "pr_ci_merge", {
             "pr_number": 7,
@@ -644,7 +663,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertTrue(validate_run_state(st)["valid"])
         advance_stage(st, "impl_review", {
             "review_result": _wf_result(kind="implementation", base_sha="abc", cand="cand-1", pkt="pkt-1", chk="chk-1"),
-            "review_packet": _wf_packet(kind="implementation", base_sha="abc", cand="cand-1", pkt="pkt-1", chk="chk-1"),
+            "review_packet": _wf_packet(kind="implementation", base_sha="abc", cand="cand-1", pkt="pkt-1", chk="chk-1", head_sha="h11"),
         })
 
         # Stop at pr_ci_merge awaiting confirmation -> re-enter with merged=True -> Stage 9
@@ -896,7 +915,7 @@ class WorkflowContractTests(unittest.TestCase):
             })
 
         # 3. Persisted Stage 5 tampering (self-review, missing binding, open major, cross-kind)
-        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
+        i_pkt = _wf_packet(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1", head_sha="h9")
         i_res = _wf_result(kind="implementation", base_sha="abc123", cand="cand-v1", pkt="pkt-v1", chk="chk-v1")
         advance_stage(st, "impl_review", {"review_result": i_res, "review_packet": i_pkt})
         self.assertTrue(validate_run_state(st)["valid"])
@@ -1563,3 +1582,341 @@ class ReviewPacketAndCLITests(unittest.TestCase):
             }),
         )
         self.assertTrue(json.loads(invoke_cli("run", "validate", "--state", state_path).stdout)["valid"])
+
+    def test_stage8_delivery_head_binding_verification_ci_merge_and_reload(self):
+        repo = self._make_repo()
+        base_sha = _git(repo, "rev-parse", "main")
+        work = Path(mkdtemp(prefix="kit-stage8-bind-"))
+        self.addCleanup(_rmtree_readonly, work)
+
+        def _init_approved_state(pkt, ver, run_id="run-s8"):
+            st = init_run(
+                [39],
+                mode="named",
+                authorization="merge",
+                run_id=run_id,
+                designer_id="designer-1",
+                designer_context="ctx-designer-1",
+                author_id="author-1",
+                author_context="ctx-author-1",
+            )
+            advance_stage(st, "select", {"eligible": True})
+            advance_stage(st, "preflight", {
+                "base_sha": base_sha,
+                "acceptance_criteria": ["AC1", "AC2", "AC3"],
+                "baseline_checks": {"status": "PASS"},
+                "verification_plan": "Run unittest",
+            })
+            pd = st["stages"]["preflight"]["plan_digest"]
+            advance_stage(st, "design_review", {
+                "review_result": _wf_result(
+                    kind="design", reviewer_id="rev-d", reviewer_context="ctx-rev-d",
+                    base_sha=base_sha, plan_digest=pd, pkt="dp-39",
+                ),
+                "review_packet": _wf_packet(kind="design", base_sha=base_sha, plan_sha=pd, pkt="dp-39"),
+            })
+            advance_stage(st, "implement", {
+                "eligibility_rechecked": True,
+                "branch": "feat/issue-13",
+                "candidate_digest": pkt["candidate_digest"],
+                "verification": ver,
+            })
+            res = _wf_result(
+                kind="implementation",
+                reviewer_id="rev-impl",
+                reviewer_context="ctx-rev-impl",
+                base_sha=pkt["base_sha"],
+                cand=pkt["candidate_digest"],
+                pkt=pkt["packet_digest"],
+                chk=pkt["checks_digest"],
+            )
+            advance_stage(st, "impl_review", {"review_result": res, "review_packet": pkt})
+            gate = evaluate_review_gate(
+                res,
+                pkt,
+                author_id="author-1",
+                author_context="ctx-author-1",
+                designer_id="designer-1",
+                designer_context="ctx-designer-1",
+            )
+            self.assertTrue(gate["passed"])
+            return st, res, gate
+
+        # 1. Clean commit A and a different commit B
+        (repo / "app.py").write_text("def hello():\n    return 'commit-A'\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "feat(#39): commit A")
+        head_a = _git(repo, "rev-parse", "HEAD")
+        pkt_a = generate_review_packet(repo, [39], ["AC1"], kind="implementation", base_ref="main", checks={"status": "PASS", "results": []})
+        ver_a = {
+            "status": "PASS",
+            "candidate_digest": pkt_a["candidate_digest"],
+            "head_sha": head_a,
+            "working_tree_dirty": False,
+            "candidate_tree_digest": pkt_a["candidate_tree_digest"],
+        }
+
+        (repo / "app.py").write_text("def hello():\n    return 'commit-B'\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "feat(#39): commit B")
+        head_b = _git(repo, "rev-parse", "HEAD")
+
+        st_a, _res_a, gate_a = _init_approved_state(pkt_a, ver_a, run_id="run-clean-a")
+        enriched_a = bind_review_approval_to_head(repo, gate_a, head_a)
+        self.assertIsNotNone(enriched_a["head_binding"]["committed_tree_sha"])
+
+        ci_a = wait_for_required_ci(
+            lambda _p, _a: {"head_sha": head_a, "checks": [{"name": "unit", "status": "PASS"}]},
+            39,
+            head_a,
+        )
+        tracker = FakeDeliveryAdapter(issues={39: {"id": 39, "state": "OPEN"}})
+        pr = prepare_or_open_pr(tracker, "feat/issue-13", "main", head_a, "feat(#39)", "Closes #39", apply=True)
+        merge_ok = execute_authorized_merge(
+            tracker,
+            pr["number"],
+            head_a,
+            enriched_a,
+            ci_a,
+            authorization="merge",
+            issue_ids=[39],
+            verification=ver_a,
+            repo_root=repo,
+            required_checks=["unit"],
+        )
+        self.assertEqual(merge_ok["status"], "MERGED_AND_CLOSED")
+
+        # Negative Stage 8 cases on clean commit A (zero state mutation on rejection)
+        base_ev = {
+            "pr_number": pr["number"],
+            "head_sha": head_a,
+            "pr_head_sha": head_a,
+            "head_binding": enriched_a["head_binding"],
+            "ci_required": True,
+            "ci_status": "PASS",
+            "ci_head_sha": head_a,
+            "ci_result": ci_a,
+            "required_checks": ["unit"],
+            "merged": True,
+            "merged_head_sha": head_a,
+            "merge_result": merge_ok,
+        }
+        bad_stage8_evs = [
+            # PR head B vs review on A
+            dict(base_ev, head_sha=head_b, pr_head_sha=head_b, ci_head_sha=head_b, merged_head_sha=head_b),
+            # pr_head_sha mismatch
+            dict(base_ev, pr_head_sha=head_b),
+            # ci_head_sha mismatch
+            dict(base_ev, ci_head_sha=head_b),
+            # merged_head_sha mismatch
+            dict(base_ev, merged_head_sha=head_b),
+            # ci_required=False
+            dict(base_ev, ci_required=False),
+            # required_checks without ci_result (D3d)
+            {k: v for k, v in base_ev.items() if k != "ci_result"},
+            # ci_result conflicts or missing/None status/head_sha (D3d, I1)
+            dict(base_ev, ci_result=dict(ci_a, status="FAIL")),
+            dict(base_ev, ci_result=dict(ci_a, head_sha=head_b)),
+            dict(base_ev, ci_result={}),
+            dict(base_ev, ci_result={"passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": None, "head_sha": None, "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": "PASS", "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": "PASS", "head_sha": None, "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": "PASS", "head_sha": "   ", "passed_checks": ["unit"]}),
+            dict(base_ev, ci_result={"status": None, "head_sha": head_a, "passed_checks": ["unit"]}),
+            dict(base_ev, required_checks=["unit", "lint"]),
+            # non-bool merged
+            dict(base_ev, merged="yes"),
+            dict(base_ev, merged=1),
+            # invalid/mismatched merge_result (D3d)
+            dict(base_ev, merge_result=dict(merge_ok, status="BLOCKED")),
+            dict(base_ev, merge_result=dict(merge_ok, head_sha=head_b)),
+            dict(base_ev, merge_result=dict(merge_ok, pr_number=999)),
+            dict(base_ev, merge_result=dict(merge_ok, reviewer_id="other-rev")),
+        ]
+        for bad_ev in bad_stage8_evs:
+            probe = json.loads(json.dumps(st_a))
+            with self.assertRaises(ValueError):
+                advance_stage(probe, "pr_ci_merge", bad_ev)
+            self.assertEqual(probe["current_stage"], "impl_review")
+
+        # Confirmation stop + pr_number mismatch guard (D3d)
+        st_confirm = json.loads(json.dumps(st_a))
+        advance_stage(st_confirm, "pr_ci_merge", dict(base_ev, merged=False, merge_result=None))
+        self.assertEqual(st_confirm["stop_reason"], "awaiting_merge_confirmation")
+        with self.assertRaises(ValueError):
+            advance_stage(st_confirm, "pr_ci_merge", dict(base_ev, pr_number=999))
+        advance_stage(st_confirm, "pr_ci_merge", base_ev)
+        self.assertEqual(st_confirm["stages"]["pr_ci_merge"]["status"], "merged")
+
+        # I4: Enriched merge_result without duplicating ev["head_binding"] succeeds (and validates live repo_root)
+        st_a_fallback = json.loads(json.dumps(st_a))
+        ev_no_hb = {k: v for k, v in base_ev.items() if k != "head_binding"}
+        ev_no_hb["repo_root"] = str(repo)
+        advance_stage(st_a_fallback, "pr_ci_merge", ev_no_hb)
+        self.assertEqual(
+            st_a_fallback["stages"]["pr_ci_merge"]["head_binding"]["committed_tree_sha"],
+            enriched_a["head_binding"]["committed_tree_sha"],
+        )
+        self.assertTrue(validate_run_state(json.loads(json.dumps(st_a_fallback)))["valid"])
+
+        # Tampered merge_result.head_binding without ev["head_binding"] is still rejected
+        tampered_mr = json.loads(json.dumps(merge_ok))
+        tampered_mr["head_binding"]["head_sha"] = head_b
+        with self.assertRaises(ValueError):
+            advance_stage(
+                json.loads(json.dumps(st_a)),
+                "pr_ci_merge",
+                dict(ev_no_hb, merge_result=tampered_mr),
+            )
+
+        # Enriched committed_head binding advances Stage 8 and reloads cleanly (D1)
+        advance_stage(st_a, "pr_ci_merge", base_ev)
+        self.assertEqual(st_a["stages"]["pr_ci_merge"]["reviewer_id"], "rev-impl")
+        self.assertEqual(st_a["stages"]["pr_ci_merge"]["head_binding"]["committed_tree_sha"], enriched_a["head_binding"]["committed_tree_sha"])
+        reloaded_a = json.loads(json.dumps(st_a))
+        self.assertTrue(validate_run_state(reloaded_a)["valid"])
+
+        # Reload tamper detection on persisted Stage 8 (I2), Stage 4 verification, packet["checks"] (D2), and Stage 9
+        tamper_cases = [
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("head_sha", head_b),
+            lambda s: s["stages"]["pr_ci_merge"].pop("head_binding"),
+            lambda s: s["stages"]["pr_ci_merge"]["head_binding"].__setitem__("head_sha", head_b),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("reviewer_id", "spoofed"),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("ci_required", False),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("ci_head_sha", head_b),
+            lambda s: s["stages"]["implement"]["verification"].__setitem__("status", "FAIL"),
+            lambda s: s["stages"]["impl_review"]["review_packet"].__setitem__("checks", {"status": "FAIL"}),
+            lambda s: s["stages"]["impl_review"]["review_packet"].__setitem__("checks", "malformed"),
+            # I2: contradictory Stage 8 (status, merged) pairs, auth bypass, and tampered carried fields
+            lambda s: (
+                s.__setitem__("authorization", "implement"),
+                s["stages"]["pr_ci_merge"].__setitem__("status", "merged"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "merged"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ready_to_merge"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", True),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ci_failed"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", True),
+                s["stages"]["pr_ci_merge"].__setitem__("ci_fix_required", True),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ci_failed"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+                s["stages"]["pr_ci_merge"].__setitem__("ci_fix_required", False),
+            ),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("status", "unknown_status"),
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+            ),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("merged", 1),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("ci_fix_required", True),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("working_tree_dirty", True),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("working_tree_dirty", 0),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("verification_status", "FAIL"),
+            lambda s: s["stages"]["pr_ci_merge"].__setitem__("verification_candidate_digest", "tampered"),
+            lambda s: (
+                s["stages"]["pr_ci_merge"].__setitem__("merged", False),
+                s["stages"]["pr_ci_merge"].__setitem__("status", "ready_to_merge"),
+                s["stages"].__setitem__("reconcile_close", {"status": "completed", "merge_confirmed": True, "issues_closed": True}),
+            ),
+        ]
+        for mutate in tamper_cases:
+            bad = json.loads(json.dumps(reloaded_a))
+            mutate(bad)
+            self.assertFalse(validate_run_state(bad)["valid"])
+
+        # 2. Working-tree review -> exact commit binding via repo_root and CLI bind-head (AC1 + D1)
+        (repo / "app.py").write_text("def hello():\n    return 'wt-reviewed'\n", encoding="utf-8")
+        (repo / "new_mod.py").write_text("X = 42\n", encoding="utf-8")
+        pkt_wt = generate_review_packet(repo, [39], ["AC1"], kind="implementation", base_ref="main", checks={"status": "PASS", "results": []})
+        self.assertTrue(pkt_wt["working_tree_dirty"])
+        ver_wt = {
+            "status": "PASS",
+            "candidate_digest": pkt_wt["candidate_digest"],
+            "head_sha": pkt_wt["head_sha"],
+            "working_tree_dirty": True,
+            "candidate_tree_digest": pkt_wt["candidate_tree_digest"],
+        }
+        st_wt, _res_wt, gate_wt = _init_approved_state(pkt_wt, ver_wt, run_id="run-wt")
+
+        # Exact commit matching the reviewed working tree
+        _git(repo, "add", "app.py", "new_mod.py")
+        _git(repo, "commit", "-m", "feat(#39): exact working-tree commit")
+        head_wt = _git(repo, "rev-parse", "HEAD")
+
+        # Additional commit changing a file -> unrelated to reviewed working tree
+        (repo / "app.py").write_text("def hello():\n    return 'wt-tampered'\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-m", "feat(#39): post-review edit")
+        head_wt_tampered = _git(repo, "rev-parse", "HEAD")
+
+        # Unmapped working-tree approval without head_binding/repo_root rejected
+        with self.assertRaises(ValueError):
+            advance_stage(json.loads(json.dumps(st_wt)), "pr_ci_merge", {
+                "pr_number": 40,
+                "head_sha": head_wt,
+                "ci_required": True,
+                "ci_status": "PASS",
+                "ci_head_sha": head_wt,
+                "merged": True,
+            })
+
+        # Modified post-review head rejected even with repo_root
+        with self.assertRaises(ValueError):
+            advance_stage(json.loads(json.dumps(st_wt)), "pr_ci_merge", {
+                "pr_number": 40,
+                "head_sha": head_wt_tampered,
+                "ci_required": True,
+                "ci_status": "PASS",
+                "ci_head_sha": head_wt_tampered,
+                "merged": True,
+                "repo_root": str(repo),
+            })
+
+        # CLI `review bind-head` produces verifiable head_binding accepted with ev.candidate_digest == committed_candidate_digest (D1)
+        approval_path = work / "wt-approval.json"
+        bound_path = work / "wt-bound.json"
+        approval_path.write_text(json.dumps(gate_wt, indent=2), encoding="utf-8")
+        invoke_cli(
+            "review", "bind-head", "--approval", approval_path, "--repo-root", repo, "--head", head_wt, "--out", bound_path,
+        )
+        bound_wt = json.loads(bound_path.read_text(encoding="utf-8"))
+        self.assertEqual(bound_wt["head_binding"]["mode"], "working_tree_to_commit")
+        self.assertEqual(bound_wt["head_sha"], head_wt)
+
+        st_wt_explicit = json.loads(json.dumps(st_wt))
+        advance_stage(st_wt_explicit, "pr_ci_merge", {
+            "pr_number": 40,
+            "head_sha": head_wt,
+            "pr_head_sha": head_wt,
+            "candidate_digest": bound_wt["head_binding"]["committed_candidate_digest"],
+            "head_binding": bound_wt["head_binding"],
+            "ci_required": True,
+            "ci_status": "PASS",
+            "ci_head_sha": head_wt,
+            "merged": True,
+            "merged_head_sha": head_wt,
+        })
+        self.assertTrue(validate_run_state(json.loads(json.dumps(st_wt_explicit)))["valid"])
+
+        # Auto-binding via repo_root also succeeds and reloads cleanly
+        st_wt_auto = json.loads(json.dumps(st_wt))
+        advance_stage(st_wt_auto, "pr_ci_merge", {
+            "pr_number": 40,
+            "head_sha": head_wt,
+            "ci_required": True,
+            "ci_status": "PASS",
+            "ci_head_sha": head_wt,
+            "merged": True,
+            "repo_root": str(repo),
+        })
+        self.assertEqual(st_wt_auto["stages"]["pr_ci_merge"]["head_binding"]["mode"], "working_tree_to_commit")
+        self.assertTrue(validate_run_state(json.loads(json.dumps(st_wt_auto)))["valid"])
