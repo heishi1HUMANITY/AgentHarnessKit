@@ -22,3 +22,13 @@ Use one argument per element, with the project root as working directory. Use a 
 | 2 | NOT_RUN or PARTIAL | Configuration missing, empty, invalid, changed during execution or a command could not start |
 
 If the process is interrupted, never use a previous receipt. A command may silently skip tests or read stale build products. Use native test counts, fresh artifacts and an independently maintained expected inventory when that matters. This gate is not a sandbox or a source of independent approval.
+
+## Derived adoption lifecycle
+
+`python tools/kit.py status <target>` derives readiness strictly from observed evidence (see [adoption-lifecycle.schema.json](../schemas/adoption-lifecycle.schema.json) and [lifecycle.py](../tools/lifecycle.py)):
+
+- `UNINITIALIZED` → `ASSESSED` → `PLANNED` → `APPLIED` → `VERIFIED` → `READY`.
+- An empty scaffold (`checks: []`) stays `APPLIED` (`explicit_scaffold: true`) and cannot become `VERIFIED` or `READY`.
+- Missing `verify.py` or malformed `checks.json` sets `incomplete_install: true` and downgrades below `APPLIED`.
+- Stale plans, changed mandatory checks, absent/non-`PASS` receipts, or missing policy approvals (when required) downgrade readiness with explicit `invalidation_reasons`.
+- `explore_lifecycle_invariants` checks this finite synthetic state space; it complements, and does not replace, real project verification.

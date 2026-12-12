@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit adoption lifecycle status",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "root",
+    "state",
+    "target_fingerprint",
+    "incomplete_install",
+    "explicit_scaffold",
+    "invalidation_reasons",
+    "evidence"
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "root": {"type": "string", "minLength": 1},
+    "state": {
+      "type": "string",
+      "enum": ["UNINITIALIZED", "ASSESSED", "PLANNED", "APPLIED", "VERIFIED", "READY"]
+    },
+    "target_fingerprint": {"type": "string", "minLength": 1},
+    "assessment_digest": {"type": ["string", "null"]},
+    "plan_digest": {"type": ["string", "null"]},
+    "incomplete_install": {"type": "boolean"},
+    "explicit_scaffold": {"type": "boolean"},
+    "invalidation_reasons": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["assessed", "planned", "applied", "verified", "approved"],
+      "properties": {
+        "assessed": {"type": "boolean"},
+        "planned": {"type": "boolean"},
+        "applied": {"type": "boolean"},
+        "verified": {"type": "boolean"},
+        "approved": {"type": "boolean"}
+      }
+    }
+  }
+}

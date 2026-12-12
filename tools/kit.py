@@ -8,6 +8,8 @@ import stat
 import sys
 
 KIT = Path(__file__).resolve().parents[1]
+if str(KIT) not in sys.path:
+    sys.path.insert(0, str(KIT))
 FOLDER = ".agent-harness"
 MARKERS = {
     "Node": ("package.json",),
@@ -144,15 +146,36 @@ def install(root, files):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("assess", "plan", "apply"))
+    parser.add_argument("action", choices=("assess", "plan", "apply", "status"))
     parser.add_argument("target", type=Path, help="explicit local project directory")
     parser.add_argument("--check", action="append", default=[], help="candidate ID from assess (repeatable)")
+    parser.add_argument("--plan", type=Path, help="plan JSON path for status")
+    parser.add_argument("--receipt", type=Path, help="verify.py receipt JSON path for status")
+    parser.add_argument("--approval", type=Path, help="approval JSON path for status")
+    parser.add_argument("--require-approval", action="store_true", help="require policy approval for READY")
+    parser.add_argument("--mandatory-check", action="append", default=[], help="mandatory check ID for status")
     args = parser.parse_args()
-    if args.action == "assess" and args.check:
+    if args.action in ("assess", "status") and args.check:
         parser.error("--check applies to plan or apply")
     root = args.target.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Expected a project directory")
+    if args.action == "status":
+        from tools.lifecycle import derive_adoption_state
+
+        plan_data = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
+        receipt_data = json.loads(args.receipt.read_text(encoding="utf-8")) if args.receipt else None
+        approval_data = json.loads(args.approval.read_text(encoding="utf-8")) if args.approval else None
+        status_data = derive_adoption_state(
+            root,
+            plan=plan_data,
+            receipt=receipt_data,
+            approval=approval_data,
+            policy_requires_approval=args.require_approval,
+            mandatory_checks=args.mandatory_check or None,
+        )
+        print(json.dumps(status_data, indent=2))
+        return
     data = inspect_root(root)
     if args.action == "assess":
         print(json.dumps(data, indent=2))
