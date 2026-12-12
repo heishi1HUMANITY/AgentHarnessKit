@@ -275,7 +275,7 @@ def verify_plan_and_render(root, plan_data, policy_digest=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover", "bundle", "diagnose", "upgrade-plan", "upgrade"))
+    parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover", "bundle", "diagnose", "upgrade-plan", "upgrade", "ci-propose", "ci-verify"))
     parser.add_argument("target", type=Path, help="explicit local project directory")
     parser.add_argument("--check", action="append", default=[], help="candidate ID from assess (repeatable)")
     parser.add_argument("--skill", action="append", default=[], help="skill name to bundle (repeatable, for bundle)")
@@ -288,10 +288,12 @@ def main():
     parser.add_argument("--approval", type=Path, help="approval JSON path for status")
     parser.add_argument("--require-approval", action="store_true", help="require policy approval for READY")
     parser.add_argument("--mandatory-check", action="append", default=[], help="mandatory check ID for status")
+    parser.add_argument("--baseline", type=Path, help="baseline manifest JSON path for ci-verify")
+    parser.add_argument("--candidate", type=Path, help="candidate manifest JSON path for ci-verify")
     args = parser.parse_args()
-    if args.action in ("assess", "status", "recover", "diagnose", "upgrade-plan", "upgrade") and (args.check or args.scaffold_only or args.skill):
+    if args.action in ("assess", "status", "recover", "diagnose", "upgrade-plan", "upgrade", "ci-propose", "ci-verify") and (args.check or args.scaffold_only or args.skill):
         parser.error("--check, --scaffold-only, and --skill do not apply here")
-    if args.action in ("assess", "status", "recover", "diagnose", "upgrade") and args.plan_out:
+    if args.action in ("assess", "status", "recover", "diagnose", "upgrade", "ci-propose", "ci-verify") and args.plan_out:
         parser.error("--plan-out applies only to plan or upgrade-plan")
     if args.action == "bundle" and (args.check or args.scaffold_only or args.plan_out or args.plan or args.policy):
         parser.error("bundle accepts --skill and --apply only")
@@ -300,6 +302,24 @@ def main():
     root = args.target.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Expected a project directory")
+    if args.action in ("ci-propose", "ci-verify"):
+        from tools.ci_integration import evaluate_protected_changes, propose_ci_integration
+
+        ci_pol = json.loads(args.policy.read_text(encoding="utf-8")) if args.policy else None
+        if args.action == "ci-propose":
+            print(json.dumps(propose_ci_integration(root, policy=ci_pol), indent=2))
+            return
+        if not args.baseline or not args.candidate or not args.receipt:
+            raise ValueError("ci-verify requires --baseline, --candidate, and --receipt.")
+        base_m = json.loads(args.baseline.read_text(encoding="utf-8"))
+        cand_m = json.loads(args.candidate.read_text(encoding="utf-8"))
+        rec_m = json.loads(args.receipt.read_text(encoding="utf-8"))
+        app_m = json.loads(args.approval.read_text(encoding="utf-8")) if args.approval else None
+        res = evaluate_protected_changes(base_m, cand_m, rec_m, approval=app_m, policy=ci_pol)
+        print(json.dumps(res, indent=2))
+        if res["status"] != "PASS":
+            sys.exit(1)
+        return
     if args.action in ("diagnose", "upgrade-plan", "upgrade"):
         from tools.maintenance import apply_upgrade, diagnose_harness, plan_upgrade
     if args.action == "diagnose":

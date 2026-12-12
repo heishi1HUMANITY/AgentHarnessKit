@@ -43,3 +43,7 @@ If the process is interrupted, never use a previous receipt. A command may silen
 ## Diagnostics and non-destructive upgrades
 
 Run `python tools/kit.py diagnose <target>` (read-only) to inspect installed `.agent-harness` assets, detect outdated templates vs manually edited files, and surface missing policy checks. Use `upgrade-plan --plan-out <plan.json>` and `upgrade --plan <plan.json> --apply` ([maintenance.py](../tools/maintenance.py)) to upgrade safely while retaining custom project checks; plain `apply` continues to refuse existing `.agent-harness` directories.
+
+## Existing CI integration and protected changes
+
+Use `python tools/kit.py ci-propose <target>` (read-only) to inspect existing CI workflows and generate an opt-in proposal that preserves all existing jobs, or a minimal workflow example ([examples/ci-integration](../examples/ci-integration/README.md)) when no CI exists. Target onboarding never couples to `.github/workflows/kit-ci.yml`. Use `ci-verify` ([ci_integration.py](../tools/ci_integration.py), [ci-policy.schema.json](../schemas/ci-policy.schema.json)) to bind protected surface changes (`runner`, `policy`, `fixtures`, `test_skips`, `model_bounds`, `expected_ids`) to an external owner approval and exact revision/diff digests.

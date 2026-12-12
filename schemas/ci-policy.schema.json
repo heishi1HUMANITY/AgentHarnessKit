@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Trusted CI and Protected Change Policy",
+  "type": "object",
+  "required": ["version", "required_jobs", "protected_surfaces", "owner_authority_source"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"type": "integer", "const": 1},
+    "baseline_revision": {"type": "string", "minLength": 1},
+    "policy_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "required_jobs": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "protected_surfaces": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "minItems": 1
+    },
+    "external_or_device_checks": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "owner_authority_source": {"type": "string", "minLength": 1}
+  }
+}
