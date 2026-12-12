@@ -1,6 +1,7 @@
-"""Inspect a root, preview a portable verification gate, or add it without overwrites."""
+"""Inspect a root, preview an exact reviewed plan, apply it, or derive status."""
 import argparse
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import sys
 KIT = Path(__file__).resolve().parents[1]
 if str(KIT) not in sys.path:
     sys.path.insert(0, str(KIT))
+KIT_VERSION = "0.2.0"
 FOLDER = ".agent-harness"
+LOCKFILES = ("pnpm-lock.yaml", "yarn.lock", "package-lock.json", "bun.lock", "bun.lockb", "Cargo.lock")
 MARKERS = {
     "Node": ("package.json",),
     "Python": ("pyproject.toml", "requirements.txt", "setup.cfg", "pytest.ini"),
@@ -144,19 +147,125 @@ def install(root, files):
         print("Added " + name)
 
 
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical_sha256(obj):
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return _sha256_bytes(raw)
+
+
+def compute_template_digests():
+    return {
+        "templates/verify.py": _sha256_bytes((KIT / "templates/verify.py").read_bytes()),
+        "templates/AGENTS.md": _sha256_bytes((KIT / "templates/AGENTS.md").read_bytes()),
+    }
+
+
+def compute_input_snapshot(root):
+    """Hash relevant manifest, lockfile, and guide presence/contents without leaking raw content."""
+    relevant = sorted({
+        *(pat for pats in MARKERS.values() for pat in pats if "*" not in pat),
+        *LOCKFILES,
+        *GUIDES,
+        *(p.name for p in root.glob("*.sln")),
+        *(p.name for p in root.glob("*.slnx")),
+        *(p.name for p in root.glob("*.csproj")),
+        *(p.name for p in root.glob("*.fsproj")),
+    })
+    snapshot = {}
+    for name in relevant:
+        path = root / name
+        if not os.path.lexists(path):
+            snapshot[name] = None
+        elif regular(path):
+            snapshot[name] = _sha256_bytes(path.read_bytes())
+        elif path.is_dir():
+            snapshot[name] = "DIR"
+        else:
+            snapshot[name] = "OTHER"
+    return snapshot
+
+
+def build_plan_artifact(root, inventory, requested, scaffold_only=False):
+    """Build a versioned, digest-bound install plan artifact without mutating target."""
+    if scaffold_only and requested:
+        raise ValueError("--scaffold-only cannot be combined with --check.")
+    if not scaffold_only and not requested:
+        raise ValueError("Select at least one --check or pass --scaffold-only.")
+    files = render(root, inventory, requested)
+    checks = [{"id": key, "argv": inventory["candidates"][key]} for key in requested]
+    body = {
+        "version": 1,
+        "kit_version": KIT_VERSION,
+        "target_root_sha256": _sha256_bytes(str(root).encode("utf-8")),
+        "template_digests": compute_template_digests(),
+        "input_snapshot": compute_input_snapshot(root),
+        "checks": checks,
+        "scaffold_only": bool(scaffold_only),
+        "outputs": {name: _sha256_bytes(contents.encode("utf-8")) for name, contents in sorted(files.items())},
+        "preserved_paths": ["AGENTS.md"] if "AGENTS.md" not in files else [],
+    }
+    body["plan_digest"] = _canonical_sha256(body)
+    return body, files
+
+
+def verify_plan_and_render(root, plan_data):
+    """Verify exact plan integrity and current inputs before writing any file."""
+    required = {
+        "version", "kit_version", "target_root_sha256", "template_digests",
+        "input_snapshot", "checks", "scaffold_only", "outputs", "preserved_paths", "plan_digest",
+    }
+    if not isinstance(plan_data, dict) or set(plan_data.keys()) != required or plan_data.get("version") != 1:
+        raise ValueError("Invalid install plan artifact structure.")
+    check_copy = {k: v for k, v in plan_data.items() if k != "plan_digest"}
+    if _canonical_sha256(check_copy) != plan_data["plan_digest"]:
+        raise ValueError("Plan digest mismatch (plan was tampered with).")
+    if plan_data["target_root_sha256"] != _sha256_bytes(str(root).encode("utf-8")):
+        raise ValueError("Plan target_root_sha256 does not match the chosen target directory.")
+    if plan_data["template_digests"] != compute_template_digests():
+        raise ValueError("Kit templates changed since the plan was created; re-run plan.")
+    if plan_data["input_snapshot"] != compute_input_snapshot(root):
+        raise ValueError("Target manifests, lockfiles, or guides changed since the plan was created; re-run plan.")
+
+    checks = plan_data["checks"]
+    if not isinstance(checks, list):
+        raise ValueError("Plan checks must be a list.")
+    if plan_data["scaffold_only"] and checks:
+        raise ValueError("Scaffold-only plan cannot contain checks.")
+    if not plan_data["scaffold_only"] and not checks:
+        raise ValueError("Plan has no checks and is not marked scaffold_only.")
+
+    requested = [c["id"] for c in checks]
+    live_inventory = inspect_root(root)
+    files = render(root, live_inventory, requested)
+    live_checks = [{"id": key, "argv": live_inventory["candidates"][key]} for key in requested]
+    if live_checks != checks:
+        raise ValueError("Resolved check commands changed since the plan was created; re-run plan.")
+    live_outputs = {name: _sha256_bytes(contents.encode("utf-8")) for name, contents in sorted(files.items())}
+    if live_outputs != plan_data["outputs"]:
+        raise ValueError("Rendered outputs differ from the reviewed plan; re-run plan.")
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("assess", "plan", "apply", "status"))
     parser.add_argument("target", type=Path, help="explicit local project directory")
     parser.add_argument("--check", action="append", default=[], help="candidate ID from assess (repeatable)")
-    parser.add_argument("--plan", type=Path, help="plan JSON path for status")
+    parser.add_argument("--scaffold-only", action="store_true", help="explicitly plan an empty scaffold gate")
+    parser.add_argument("--plan-out", type=Path, help="write reviewed plan JSON outside target (for plan)")
+    parser.add_argument("--plan", type=Path, help="exact reviewed plan JSON (required for apply, optional for status)")
     parser.add_argument("--receipt", type=Path, help="verify.py receipt JSON path for status")
     parser.add_argument("--approval", type=Path, help="approval JSON path for status")
     parser.add_argument("--require-approval", action="store_true", help="require policy approval for READY")
     parser.add_argument("--mandatory-check", action="append", default=[], help="mandatory check ID for status")
     args = parser.parse_args()
-    if args.action in ("assess", "status") and args.check:
-        parser.error("--check applies to plan or apply")
+    if args.action in ("assess", "status") and (args.check or args.scaffold_only or args.plan_out):
+        parser.error("--check, --scaffold-only, and --plan-out apply only to plan")
+    if args.action == "apply" and (args.check or args.scaffold_only or args.plan_out):
+        parser.error("apply accepts --plan only; preview changes with plan first")
     root = args.target.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Expected a project directory")
@@ -182,17 +291,35 @@ def main():
         return
     if root == KIT or root.parent == root or root == Path.home().resolve():
         raise ValueError("Choose a target project separate from the kit, home and filesystem root.")
-    files = render(root, data, args.check)
-    print(f"Target: {root}")
-    if "AGENTS.md" not in files:
-        print("Existing AGENTS.md preserved. Propose a separate link to the gate if needed.")
-    if not args.check:
-        print("No checks selected. The generated gate will return NOT_RUN until configured.")
+
     if args.action == "plan":
+        plan_artifact, files = build_plan_artifact(root, data, args.check, scaffold_only=args.scaffold_only)
+        print(f"Target: {root}")
+        if "AGENTS.md" not in files:
+            print("Existing AGENTS.md preserved. Propose a separate link to the gate if needed.")
+        if args.scaffold_only:
+            print("Scaffold-only plan selected. The generated gate will return NOT_RUN until configured.")
         for name, contents in files.items():
             sys.stdout.writelines(difflib.unified_diff([], contents.splitlines(True),
                                                        fromfile="/dev/null", tofile=name))
+        if args.plan_out:
+            out_resolved = args.plan_out.resolve()
+            if out_resolved == root or out_resolved.is_relative_to(root):
+                raise ValueError("--plan-out must be outside the target project directory.")
+            out_resolved.parent.mkdir(parents=True, exist_ok=True)
+            out_resolved.write_text(json.dumps(plan_artifact, indent=2) + "\n", encoding="utf-8")
+            print(f"Plan written to {out_resolved} (digest: {plan_artifact['plan_digest']})")
+        else:
+            print(f"Plan digest: {plan_artifact['plan_digest']}")
     else:
+        if not args.plan:
+            raise ValueError("apply requires --plan PATH from a reviewed plan invocation.")
+        plan_data = json.loads(args.plan.read_text(encoding="utf-8"))
+        files = verify_plan_and_render(root, plan_data)
+        print(f"Target: {root}")
+        print("Plan integrity verified (human authorization remains separate).")
+        if "AGENTS.md" not in files:
+            print("Existing AGENTS.md preserved. Propose a separate link to the gate if needed.")
         install(root, files)
         print("No project commands were executed. Review checks.json before running verify.py.")
 

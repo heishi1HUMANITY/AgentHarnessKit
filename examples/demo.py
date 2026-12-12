@@ -19,7 +19,16 @@ def expect(target, label, expected, code):
 
 
 def demo(target):
-    subprocess.run([sys.executable, str(KIT / "tools/kit.py"), "apply", str(target)], check=True)
+    with tempfile.TemporaryDirectory(prefix="harness-plan-") as plan_dir:
+        plan_path = Path(plan_dir) / "plan.json"
+        subprocess.run(
+            [sys.executable, str(KIT / "tools/kit.py"), "plan", str(target), "--scaffold-only", "--plan-out", str(plan_path)],
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(KIT / "tools/kit.py"), "apply", str(target), "--plan", str(plan_path)],
+            check=True,
+        )
     expect(target, "Empty gate", "NOT_RUN", 2)
     shutil.copyfile(KIT / "examples/check_boundary.py", target / "check_boundary.py")
     check = {"id": "dependency-boundary", "argv": ["{python}", "check_boundary.py"]}

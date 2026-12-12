@@ -58,7 +58,11 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(evaluate_transition("ASSESSED", "READY", s1)["allowed"])
 
         # Apply and verify via synthetic PASS receipt -> READY
-        invoke_kit("apply", root, "--check", "node-test")
+        plan_dir = Path(mkdtemp(prefix="kit-lc-plan-"))
+        self.addCleanup(shutil.rmtree, plan_dir, ignore_errors=True)
+        plan_path = plan_dir / "plan.json"
+        invoke_kit("plan", root, "--check", "node-test", "--plan-out", plan_path)
+        invoke_kit("apply", root, "--plan", plan_path)
         cfg_sha = hashlib.sha256((root / ".agent-harness/checks.json").read_bytes()).hexdigest()
         fp = compute_target_fingerprint(root)
         assess = inspect_root(root)

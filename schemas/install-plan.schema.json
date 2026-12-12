@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit exact reviewed install plan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "kit_version",
+    "target_root_sha256",
+    "template_digests",
+    "input_snapshot",
+    "checks",
+    "scaffold_only",
+    "outputs",
+    "preserved_paths",
+    "plan_digest"
+  ],
+  "properties": {
+    "version": {"const": 1},
+    "kit_version": {"type": "string", "minLength": 1},
+    "target_root_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+    "template_digests": {
+      "type": "object",
+      "additionalProperties": {"type": "string"}
+    },
+    "input_snapshot": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "null"]
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "argv"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "argv": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "scaffold_only": {"type": "boolean"},
+    "outputs": {
+      "type": "object",
+      "additionalProperties": {"type": "string"}
+    },
+    "preserved_paths": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "plan_digest": {"type": "string", "minLength": 64, "maxLength": 64}
+  }
+}
