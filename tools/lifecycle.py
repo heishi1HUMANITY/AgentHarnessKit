@@ -90,7 +90,10 @@ def derive_adoption_state(
             reasons.append("invalid_plan_checks")
         else:
             planned = True
-            planned_checks = list(plan["checks"])
+            planned_checks = [
+                c["id"] if isinstance(c, dict) else c
+                for c in plan["checks"]
+            ]
             plan_digest = _canonical_sha256(plan)
 
     # 3. Applied (.agent-harness or explicit native gate)
@@ -112,7 +115,7 @@ def derive_adoption_state(
                 raw_checks = checks_file.read_bytes()
                 live_config_sha = hashlib.sha256(raw_checks).hexdigest()
                 parsed = json.loads(raw_checks.decode("utf-8"))
-                if parsed.get("version") != 1 or not isinstance(parsed.get("checks"), list):
+                if parsed.get("version") not in (1, 2) or not isinstance(parsed.get("checks"), list):
                     raise ValueError("invalid checks.json")
                 live_check_ids = [c["id"] for c in parsed["checks"] if isinstance(c, dict) and "id" in c]
                 if len(live_check_ids) == 0:
@@ -143,12 +146,18 @@ def derive_adoption_state(
             reasons.append("missing_verification_receipt")
         elif receipt.get("status") != "PASS":
             reasons.append(f"verification_not_pass:{receipt.get('status')}")
+        elif receipt.get("missing_mandatory_ids"):
+            reasons.append("missing_mandatory_ids:" + ",".join(receipt["missing_mandatory_ids"]))
+        elif receipt.get("scope_mismatch"):
+            reasons.append("scope_mismatch")
         elif live_config_sha and receipt.get("config_sha256") != live_config_sha:
             reasons.append("stale_receipt_config_mismatch")
         else:
             results = receipt.get("results") or []
             if not results:
                 reasons.append("empty_verification_results")
+            elif any(isinstance(r, dict) and r.get("kind") == "junit" and r.get("tests_executed", 0) <= 0 for r in results):
+                reasons.append("junit_zero_executed_tests")
             else:
                 passed_ids = {
                     r.get("id") for r in results if isinstance(r, dict) and r.get("status") == "PASS"

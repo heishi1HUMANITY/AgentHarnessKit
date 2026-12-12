@@ -13,7 +13,14 @@ Configure `.agent-harness/checks.json` as an ordered list of required commands. 
 
 Use one argument per element, with the project root as working directory. Use a reviewed wrapper for multi-step jobs. The first element `{python}` selects the running interpreter. Never insert untrusted strings, shell fragments or credentials. Executing checks runs project code with the current user's privileges. Inspect CI, the configuration and scripts first, including changes in incoming branches.
 
-`python .agent-harness/verify.py` emits JSON on stdout. Child output goes to stderr and may be sensitive. No report file is written. Use the exit code and JSON from the same invocation. Check the run ID, optional Git HEAD, configuration digest and expected check IDs. HEAD alone cannot identify uncommitted inputs. CI must independently bind evidence to the reviewed inputs and enforce the expected checks.
+`python .agent-harness/verify.py` (or `python .agent-harness/verify.py --policy policy.json`) emits JSON on stdout (see [verify-receipt.schema.json](../schemas/verify-receipt.schema.json)). Child output goes to stderr and may be sensitive. No report file is written. Use the exit code and JSON from the same invocation. Check the run ID, optional Git HEAD and dirty flag, input snapshot, configuration/policy digests, `missing_mandatory_ids`, `scope_mismatch`, and expected check IDs. HEAD alone cannot identify uncommitted inputs.
+
+### v1 to v2 checks and JUnit XML evidence
+
+- **v1 (`version: 1`)**: command-only checks (`{id, argv}`) remain supported for build/lint commands that pass on exit 0 without a test count.
+- **v2 (`version: 2`)**: adds optional `scope` and `kind: "junit"` with `report_path` and `skip_policy` (`"forbid"` default, or `"allow_partial"`).
+- A `junit` check fails if the command exits nonzero (even if XML says passed), if the report is stale or malformed, if test cases are duplicated, if 0 tests are discovered, if all tests are skipped, or if skips occur under `"forbid"`.
+- `--policy <path>` ([verify-policy.schema.json](../schemas/verify-policy.schema.json)) enforces `mandatory_ids` and `expected_scope` independently of `checks.json`.
 
 | Exit | Status | Meaning |
 | --- | --- | --- |
