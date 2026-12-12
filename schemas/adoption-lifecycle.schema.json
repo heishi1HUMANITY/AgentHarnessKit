@@ -37,8 +37,6 @@
         "gate_only",
         "gate_and_bundle",
         "gate_with_invalid_bundle",
-        "native_gate",
-        "native_gate_and_bundle",
         "incomplete"
       ]
     },

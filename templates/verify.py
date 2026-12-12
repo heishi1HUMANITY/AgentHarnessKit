@@ -1,10 +1,12 @@
 """Run the reviewed local checks. Print one receipt to stdout, progress to stderr."""
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import uuid
@@ -12,6 +14,20 @@ import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+
+_PROTECTED_PATHS = frozenset({".agent-harness/checks.json", ".agent-harness/verify.py"})
+_TRANSIENT_CACHE_DIRS = frozenset({
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".hypothesis",
+    ".tox",
+    ".nox",
+    ".nyc_output",
+})
+_TRANSIENT_CACHE_FILES = frozenset({".phpunit.result.cache", ".coverage"})
+_TRANSIENT_CACHE_SUFFIXES = (".pyc", ".pyo")
 
 
 def unique_fields(pairs):
@@ -81,34 +97,379 @@ def load_policy(raw):
     return data
 
 
-def git_info():
-    head = None
-    dirty = None
+def _is_transient_cache(rel_posix):
+    if rel_posix in _PROTECTED_PATHS:
+        return False
+    parts = rel_posix.split("/")
+    if any(part in _TRANSIENT_CACHE_DIRS for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    return name in _TRANSIENT_CACHE_DIRS or name in _TRANSIENT_CACHE_FILES or name.endswith(_TRANSIENT_CACHE_SUFFIXES)
+
+
+def _is_reparse_or_symlink(path, st=None):
     try:
-        r_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT,
-                                capture_output=True, text=True, errors="replace", timeout=5)
-        if r_head.returncode == 0:
-            head = r_head.stdout.strip()
-            r_st = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
-                                  capture_output=True, text=True, errors="replace", timeout=5)
-            if r_st.returncode == 0:
-                dirty = bool(r_st.stdout.strip())
+        info = st if st is not None else path.lstat()
+        return stat.S_ISLNK(info.st_mode) or bool(
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+    except OSError:
+        return False
+
+
+def _normalize_confined_relpath(root, raw_path):
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\0" in raw_path:
+        return None
+    try:
+        root_res = Path(root).resolve(strict=True)
+    except OSError:
+        return None
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            rel = candidate.resolve().relative_to(root_res)
+        except (OSError, ValueError):
+            return None
+        cur = root_res
+        for part in rel.parts:
+            cur = cur / part
+            if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
+                return None
+    else:
+        if candidate.drive or candidate.root or ".." in candidate.parts:
+            return None
+        cur = root_res
+        for part in candidate.parts:
+            cur = cur / part
+            if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
+                return None
+        try:
+            rel = (root_res / candidate).resolve().relative_to(root_res)
+        except (OSError, ValueError):
+            return None
+    rel_posix = rel.as_posix()
+    if not rel_posix or rel_posix == "." or rel_posix in _PROTECTED_PATHS:
+        return None
+    if rel_posix == ".git" or rel_posix.startswith(".git/"):
+        return None
+    return rel_posix
+
+
+def _declared_junit_reports(root, checks):
+    reports = set()
+    if not isinstance(checks, list):
+        return reports
+    for check in checks:
+        if not isinstance(check, dict) or check.get("kind", "command") != "junit":
+            continue
+        rel = _normalize_confined_relpath(root, check.get("report_path"))
+        if rel is not None:
+            reports.add(rel)
+    return reports
+
+
+def _stdout_stat():
+    try:
+        st_out = os.fstat(sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+        return None
+    if not stat.S_ISREG(st_out.st_mode):
+        return None
+    return st_out
+
+
+def _sha256_file(path):
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _git_workspace_context(root_res):
+    try:
+        r_in = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(root_res),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        if r_in.returncode != 0 or r_in.stdout.strip().lower() != "true":
+            return False, None, ""
+        r_top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(root_res),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        if r_top.returncode != 0 or not r_top.stdout.strip():
+            return False, None, ""
+        toplevel = Path(r_top.stdout.strip()).resolve()
+        if root_res == toplevel:
+            repo_prefix = ""
+        elif root_res.is_relative_to(toplevel):
+            repo_prefix = root_res.relative_to(toplevel).as_posix()
+        else:
+            return False, None, ""
+        r_head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(root_res),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        head = r_head.stdout.strip() if r_head.returncode == 0 and r_head.stdout.strip() else None
+        return True, head, repo_prefix
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        return False, None, ""
+
+
+def _strip_repo_prefix(path_str, repo_prefix):
+    norm = path_str.replace("\\", "/")
+    if not repo_prefix:
+        return norm
+    prefix_slash = repo_prefix + "/"
+    if norm.startswith(prefix_slash):
+        return norm[len(prefix_slash):]
+    return None
+
+
+def _collect_workspace_evidence(
+    root,
+    config_bytes,
+    *,
+    declared_reports=None,
+    exclude_evidence_paths=None,
+    match_stdout_stat=None,
+):
+    root_res = Path(root).resolve(strict=True)
+    reports = set(declared_reports or ()) - _PROTECTED_PATHS
+    evidence_exclusions = set(exclude_evidence_paths or ()) - _PROTECTED_PATHS
+    is_git, head, repo_prefix = _git_workspace_context(root_res)
+    dirty = None
+    entries = {}
+    used_git_listing = False
+
+    if is_git:
+        try:
+            r_tracked = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-files", "--cached", "-z"],
+                cwd=str(root_res),
+                capture_output=True,
+                timeout=10,
+            )
+            r_ls = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                cwd=str(root_res),
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            r_tracked = None
+            r_ls = None
+
+        if r_tracked is not None and r_ls is not None and r_tracked.returncode == 0 and r_ls.returncode == 0:
+            used_git_listing = True
+            tracked_paths = {
+                raw_p.decode("utf-8", errors="surrogateescape").replace("\\", "/")
+                for raw_p in r_tracked.stdout.split(b"\0")
+                if raw_p
+            }
+            candidates = {
+                raw_p.decode("utf-8", errors="surrogateescape").replace("\\", "/")
+                for raw_p in r_ls.stdout.split(b"\0")
+                if raw_p
+            }
+            for protected in _PROTECTED_PATHS:
+                if os.path.lexists(root_res / protected):
+                    candidates.add(protected)
+
+            stdout_relpaths = set()
+            for rel_posix in sorted(candidates):
+                if not rel_posix or rel_posix == ".git" or rel_posix.startswith(".git/"):
+                    continue
+                if _is_transient_cache(rel_posix):
+                    continue
+                full = root_res / rel_posix
+                if not os.path.lexists(full):
+                    if rel_posix in reports:
+                        continue
+                    if rel_posix in tracked_paths:
+                        entries[rel_posix] = ("MISSING", "MISSING")
+                    continue
+                try:
+                    st = full.lstat()
+                except OSError:
+                    continue
+                is_reparse = _is_reparse_or_symlink(full, st)
+                is_reg = stat.S_ISREG(st.st_mode) and not is_reparse
+                if is_reg and rel_posix in reports:
+                    continue
+                if is_reg and rel_posix not in tracked_paths and rel_posix not in _PROTECTED_PATHS:
+                    if rel_posix in evidence_exclusions:
+                        continue
+                    if match_stdout_stat is not None and os.path.samestat(match_stdout_stat, st):
+                        stdout_relpaths.add(rel_posix)
+                        continue
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        entries[rel_posix] = ("SYMLINK", os.readlink(full))
+                    except OSError:
+                        entries[rel_posix] = ("SYMLINK", "UNREADABLE")
+                elif is_reparse:
+                    entries[rel_posix] = ("REPARSE", "REPARSE")
+                elif stat.S_ISDIR(st.st_mode):
+                    entries[rel_posix] = ("DIR", "DIR")
+                elif is_reg:
+                    try:
+                        entries[rel_posix] = ("FILE", _sha256_file(full))
+                    except OSError:
+                        entries[rel_posix] = ("FILE", "UNREADABLE")
+                else:
+                    entries[rel_posix] = ("OTHER", "OTHER")
+
+            if head is not None:
+                try:
+                    r_st = subprocess.run(
+                        ["git", "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all", "-z", "--", "."],
+                        cwd=str(root_res),
+                        capture_output=True,
+                        timeout=10,
+                    )
+                    if r_st.returncode == 0:
+                        dirty = False
+                        tokens = r_st.stdout.split(b"\0")
+                        idx = 0
+                        while idx < len(tokens):
+                            entry = tokens[idx]
+                            idx += 1
+                            if not entry or len(entry) < 4:
+                                continue
+                            xy = entry[:2].decode("ascii", errors="replace")
+                            raw_paths = [entry[3:].decode("utf-8", errors="surrogateescape")]
+                            if ("R" in xy or "C" in xy) and idx < len(tokens):
+                                raw_paths.append(tokens[idx].decode("utf-8", errors="surrogateescape"))
+                                idx += 1
+                            rels = []
+                            for rp in raw_paths:
+                                stripped = _strip_repo_prefix(rp, repo_prefix)
+                                if stripped:
+                                    rels.append(stripped)
+                            if not rels:
+                                continue
+                            if xy == "??":
+                                rel = rels[0]
+                                if (
+                                    _is_transient_cache(rel)
+                                    or rel in reports
+                                    or rel in evidence_exclusions
+                                    or rel in stdout_relpaths
+                                ):
+                                    continue
+                                dirty = True
+                                break
+                            if all(_is_transient_cache(r) or r in reports for r in rels):
+                                continue
+                            dirty = True
+                            break
+                except (OSError, subprocess.TimeoutExpired):
+                    dirty = None
+
+    if not used_git_listing:
+        for dirpath, dirnames, filenames in os.walk(root_res, topdown=True, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            rel_dir = Path(dirpath).relative_to(root_res)
+            kept_dirs = []
+            for dname in dirnames:
+                if dname == ".git" or dname in _TRANSIENT_CACHE_DIRS:
+                    continue
+                rel_posix = (rel_dir / dname).as_posix() if rel_dir != Path(".") else dname
+                dpath = Path(dirpath) / dname
+                try:
+                    st = dpath.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        entries[rel_posix] = ("SYMLINK", os.readlink(dpath))
+                    except OSError:
+                        entries[rel_posix] = ("SYMLINK", "UNREADABLE")
+                    continue
+                if _is_reparse_or_symlink(dpath, st):
+                    entries[rel_posix] = ("REPARSE", "REPARSE")
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                rel_posix = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+                if _is_transient_cache(rel_posix):
+                    continue
+                fpath = Path(dirpath) / fname
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                is_reparse = _is_reparse_or_symlink(fpath, st)
+                is_reg = stat.S_ISREG(st.st_mode) and not is_reparse
+                if is_reg:
+                    if rel_posix in reports:
+                        continue
+                    if rel_posix not in _PROTECTED_PATHS:
+                        if rel_posix in evidence_exclusions:
+                            continue
+                        if match_stdout_stat is not None and os.path.samestat(match_stdout_stat, st):
+                            continue
+                    try:
+                        entries[rel_posix] = ("FILE", _sha256_file(fpath))
+                    except OSError:
+                        entries[rel_posix] = ("FILE", "UNREADABLE")
+                elif stat.S_ISLNK(st.st_mode):
+                    try:
+                        entries[rel_posix] = ("SYMLINK", os.readlink(fpath))
+                    except OSError:
+                        entries[rel_posix] = ("SYMLINK", "UNREADABLE")
+                elif is_reparse:
+                    entries[rel_posix] = ("REPARSE", "REPARSE")
+                else:
+                    entries[rel_posix] = ("OTHER", "OTHER")
+
+    hasher = hashlib.sha256()
+    hasher.update(b"ahk-snapshot-v2\0")
+    hasher.update(hashlib.sha256(config_bytes).hexdigest().encode("ascii") + b"\0")
+    for rel_posix in sorted(entries):
+        kind, val = entries[rel_posix]
+        hasher.update(f"{kind}\0{rel_posix}\0{val}\0".encode("utf-8", errors="surrogateescape"))
+    return head, dirty, hasher.hexdigest()
+
+
+def git_info(declared_reports=None):
+    head, dirty, _ = _collect_workspace_evidence(
+        ROOT,
+        b"",
+        declared_reports=declared_reports,
+        match_stdout_stat=_stdout_stat(),
+    )
     return head, dirty
 
 
-def input_snapshot_digest(config_bytes):
-    hasher = hashlib.sha256()
-    hasher.update(hashlib.sha256(config_bytes).digest())
-    for item in sorted(ROOT.iterdir(), key=lambda p: p.name):
-        if item.is_file() and not item.is_symlink():
-            hasher.update(item.name.encode("utf-8"))
-            try:
-                hasher.update(hashlib.sha256(item.read_bytes()).digest())
-            except OSError:
-                pass
-    return hasher.hexdigest()
+def input_snapshot_digest(config_bytes, declared_reports=None):
+    _, _, digest = _collect_workspace_evidence(
+        ROOT,
+        config_bytes,
+        declared_reports=declared_reports,
+        match_stdout_stat=_stdout_stat(),
+    )
+    return digest
 
 
 def _file_sig(path):
@@ -793,11 +1154,11 @@ def main(cli_args=None):
     parser.add_argument("--policy", type=Path, help="Optional independent policy JSON path")
     args = parser.parse_args(cli_args)
 
-    head, dirty = git_info()
+    stdout_st = _stdout_stat()
     report = {
         "run": str(uuid.uuid4()),
-        "head": head,
-        "dirty": dirty,
+        "head": None,
+        "dirty": None,
         "input_snapshot_sha256": hashlib.sha256(b"").hexdigest(),
         "config_sha256": None,
         "policy_sha256": None,
@@ -809,18 +1170,37 @@ def main(cli_args=None):
     raw = b""
     policy_raw = None
     policy = None
+    declared_reports = set()
     try:
         raw = (HERE / "checks.json").read_bytes()
         report["config_sha256"] = hashlib.sha256(raw).hexdigest()
-        report["input_snapshot_sha256"] = input_snapshot_digest(raw)
         scope, checks = load_checks(raw)
         if not checks:
             raise ValueError("no checks configured")
+        declared_reports = _declared_junit_reports(ROOT, checks)
+        pre_head, pre_dirty, pre_snapshot = _collect_workspace_evidence(
+            ROOT,
+            raw,
+            declared_reports=declared_reports,
+            match_stdout_stat=stdout_st,
+        )
+        report["head"] = pre_head
+        report["dirty"] = pre_dirty
+        report["input_snapshot_sha256"] = pre_snapshot
         if args.policy:
             policy_raw = args.policy.read_bytes()
             report["policy_sha256"] = hashlib.sha256(policy_raw).hexdigest()
             policy = load_policy(policy_raw)
     except (OSError, ValueError) as error:
+        err_head, err_dirty, err_snapshot = _collect_workspace_evidence(
+            ROOT,
+            raw,
+            declared_reports=declared_reports,
+            match_stdout_stat=stdout_st,
+        )
+        report["head"] = err_head
+        report["dirty"] = err_dirty
+        report["input_snapshot_sha256"] = err_snapshot
         print(error, file=sys.stderr)
         report["reason"] = "missing, empty or invalid checks.json or policy"
         print(json.dumps(report))
@@ -895,13 +1275,22 @@ def main(cli_args=None):
 
     outcomes = {r["status"] for r in report["results"]}
     try:
-        stable = (HERE / "checks.json").read_bytes() == raw
+        post_raw = (HERE / "checks.json").read_bytes()
+        stable = post_raw == raw
         if args.policy and policy_raw is not None:
             stable = stable and (args.policy.read_bytes() == policy_raw)
+        if stable:
+            post_head, post_dirty, post_snapshot = _collect_workspace_evidence(
+                ROOT,
+                post_raw,
+                declared_reports=declared_reports,
+                match_stdout_stat=stdout_st,
+            )
+            stable = (post_head, post_dirty, post_snapshot) == (pre_head, pre_dirty, pre_snapshot)
     except OSError:
         stable = False
     if not stable:
-        report["reason"] = "checks.json or policy changed or became unavailable during the run"
+        report["reason"] = "workspace inputs, checks.json, or policy changed or became unavailable during the run"
 
     if "FAIL" in outcomes or report["scope_mismatch"]:
         report["status"] = "FAIL"

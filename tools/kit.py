@@ -86,6 +86,7 @@ from tools.installer import (
     inspect_harness_layout,
     install_staged,
     recover_partial_install,
+    validate_output_path,
     validate_target_root,
 )
 from tools.php_discovery import discover_php
@@ -195,10 +196,7 @@ def inspect_root(root):
     return result
 
 
-def render(root, inventory, requested):
-    layout = inspect_harness_layout(root, kit_root=KIT)
-    if not layout["can_install_gate"]:
-        raise ValueError(layout["install_conflict_reason"])
+def _render_files(inventory, requested, *, include_agents_md):
     candidates = inventory["candidates"]
     if len(set(requested)) != len(requested) or set(requested) - candidates.keys():
         raise ValueError("Unknown or duplicate --check. Choose IDs from assess.")
@@ -207,9 +205,16 @@ def render(root, inventory, requested):
         FOLDER + "/checks.json": json.dumps(config, indent=2) + "\n",
         FOLDER + "/verify.py": (KIT / "templates/verify.py").read_text(encoding="utf-8"),
     }
-    if not os.path.lexists(root / "AGENTS.md"):
+    if include_agents_md:
         files["AGENTS.md"] = (KIT / "templates/AGENTS.md").read_text(encoding="utf-8")
     return files
+
+
+def render(root, inventory, requested):
+    layout = inspect_harness_layout(root, kit_root=KIT)
+    if not layout["can_install_gate"]:
+        raise ValueError(layout["install_conflict_reason"])
+    return _render_files(inventory, requested, include_agents_md=not os.path.lexists(root / "AGENTS.md"))
 
 
 def install(root, files):
@@ -228,9 +233,28 @@ def _sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _is_sha256_hex(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+_PRESERVED_DIFFER = "Preserved paths differ from the reviewed plan; re-run plan."
+
+
 def _canonical_sha256(obj):
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return _sha256_bytes(raw)
+
+
+def compute_target_root_sha256(root):
+    """Compute canonical SHA-256 identity of the resolved target project directory."""
+    target = Path(root).resolve(strict=True)
+    return _sha256_bytes(str(target).encode("utf-8"))
+
+
+def compute_plan_digest(plan_body):
+    """Compute the canonical plan digest over all plan fields except 'plan_digest'."""
+    body = {k: v for k, v in plan_body.items() if k != "plan_digest"}
+    return _canonical_sha256(body)
 
 
 def compute_template_digests():
@@ -332,7 +356,7 @@ def build_plan_artifact(root, inventory, requested, scaffold_only=False, policy_
     body = {
         "version": 1,
         "kit_version": KIT_VERSION,
-        "target_root_sha256": _sha256_bytes(str(root).encode("utf-8")),
+        "target_root_sha256": compute_target_root_sha256(root),
         "template_digests": compute_template_digests(),
         "input_snapshot": compute_input_snapshot(root),
         "checks": checks,
@@ -342,12 +366,25 @@ def build_plan_artifact(root, inventory, requested, scaffold_only=False, policy_
     }
     if policy_digest is not None:
         body["policy_digest"] = policy_digest
-    body["plan_digest"] = _canonical_sha256(body)
+    body["plan_digest"] = compute_plan_digest(body)
     return body, files
 
 
-def verify_plan_and_render(root, plan_data, policy_digest=None):
-    """Verify exact plan integrity and current inputs before writing any file."""
+def validate_plan_artifact(root, plan_data, *, policy_digest=None, check_policy_digest=False, allow_applied=False):
+    """Validate an emitted install plan artifact against current target state without mutating disk."""
+    def _fail(reason, message):
+        return {
+            "valid": False,
+            "reasons": [reason],
+            "error_message": message,
+            "plan_digest": None,
+            "checks": None,
+            "outputs": None,
+            "preserved_paths": [],
+            "scaffold_only": False,
+            "files": None,
+        }
+
     required = {
         "version", "kit_version", "target_root_sha256", "template_digests",
         "input_snapshot", "checks", "scaffold_only", "outputs", "preserved_paths", "plan_digest",
@@ -357,53 +394,205 @@ def verify_plan_and_render(root, plan_data, policy_digest=None):
         not isinstance(plan_data, dict)
         or not required.issubset(plan_data.keys())
         or (set(plan_data.keys()) - required - optional)
+        or type(plan_data.get("version")) is not int
         or plan_data.get("version") != 1
+        or not isinstance(plan_data.get("kit_version"), str)
+        or not plan_data["kit_version"].strip()
+        or not _is_sha256_hex(plan_data.get("target_root_sha256"))
+        or not _is_sha256_hex(plan_data.get("plan_digest"))
+        or type(plan_data.get("scaffold_only")) is not bool
+        or not isinstance(plan_data.get("template_digests"), dict)
+        or not all(
+            isinstance(k, str) and bool(k) and isinstance(v, str) and bool(v)
+            for k, v in plan_data["template_digests"].items()
+        )
+        or not isinstance(plan_data.get("input_snapshot"), dict)
+        or not all(
+            isinstance(k, str) and bool(k) and (v is None or isinstance(v, str))
+            for k, v in plan_data["input_snapshot"].items()
+        )
+        or not isinstance(plan_data.get("outputs"), dict)
+        or not all(
+            isinstance(k, str) and bool(k) and _is_sha256_hex(v)
+            for k, v in plan_data["outputs"].items()
+        )
+        or not isinstance(plan_data.get("preserved_paths"), list)
+        or not all(isinstance(p, str) and bool(p) for p in plan_data["preserved_paths"])
     ):
-        raise ValueError("Invalid install plan artifact structure.")
-    check_copy = {k: v for k, v in plan_data.items() if k != "plan_digest"}
-    if _canonical_sha256(check_copy) != plan_data["plan_digest"]:
-        raise ValueError("Plan digest mismatch (plan was tampered with).")
-    if plan_data.get("policy_digest") != policy_digest:
-        raise ValueError("Policy digest mismatch between plan and current --policy.")
-    if plan_data["target_root_sha256"] != _sha256_bytes(str(root).encode("utf-8")):
-        raise ValueError("Plan target_root_sha256 does not match the chosen target directory.")
-    if plan_data["template_digests"] != compute_template_digests():
-        raise ValueError("Kit templates changed since the plan was created; re-run plan.")
-    if plan_data["input_snapshot"] != compute_input_snapshot(root):
-        raise ValueError("Target manifests, lockfiles, or guides changed since the plan was created; re-run plan.")
+        return _fail("invalid_plan_artifact", "Invalid install plan artifact structure.")
+
+    if "policy_digest" in plan_data:
+        pd = plan_data["policy_digest"]
+        if pd is not None and (not isinstance(pd, str) or not pd.strip()):
+            return _fail("invalid_plan_artifact", "Invalid install plan policy_digest.")
+
+    if compute_plan_digest(plan_data) != plan_data["plan_digest"]:
+        return _fail("invalid_plan_digest", "Plan digest mismatch (plan was tampered with).")
 
     checks = plan_data["checks"]
     if not isinstance(checks, list):
-        raise ValueError("Plan checks must be a list.")
+        return _fail("invalid_plan_artifact", "Plan checks must be a list.")
+    seen_ids = set()
+    for item in checks:
+        if (
+            not isinstance(item, dict)
+            or set(item.keys()) != {"id", "argv"}
+            or not isinstance(item["id"], str)
+            or not item["id"].strip()
+            or item["id"] in seen_ids
+            or not isinstance(item["argv"], list)
+            or not item["argv"]
+            or not all(isinstance(arg, str) and bool(arg) and "\0" not in arg for arg in item["argv"])
+        ):
+            return _fail("invalid_plan_artifact", "Invalid check entry in install plan.")
+        seen_ids.add(item["id"])
+
     if plan_data["scaffold_only"] and checks:
-        raise ValueError("Scaffold-only plan cannot contain checks.")
+        return _fail("invalid_plan_artifact", "Scaffold-only plan cannot contain checks.")
     if not plan_data["scaffold_only"] and not checks:
-        raise ValueError("Plan has no checks and is not marked scaffold_only.")
+        return _fail("invalid_plan_artifact", "Plan has no checks and is not marked scaffold_only.")
+
+    preserved_paths = plan_data["preserved_paths"]
+    plan_snapshot = plan_data["input_snapshot"]
+    plan_outputs = plan_data["outputs"]
+    if (
+        preserved_paths != sorted(set(preserved_paths))
+        or not set(preserved_paths).issubset({"AGENTS.md", BUNDLE_DIR})
+        or "AGENTS.md" not in plan_snapshot
+        or FOLDER not in plan_snapshot
+        or plan_snapshot[FOLDER] not in (None, "DIR")
+    ):
+        return _fail("invalid_plan_artifact", "Invalid preserved_paths in install plan.")
+    if "AGENTS.md" in preserved_paths:
+        if plan_snapshot.get("AGENTS.md") is None or "AGENTS.md" in plan_outputs:
+            return _fail("invalid_plan_artifact", "Inconsistent preserved_paths for existing AGENTS.md.")
+    else:
+        if plan_snapshot.get("AGENTS.md") is not None or "AGENTS.md" not in plan_outputs:
+            return _fail("invalid_plan_artifact", "Inconsistent preserved_paths for generated AGENTS.md.")
+    bundle_preserved = BUNDLE_DIR in preserved_paths
+    if bundle_preserved != (plan_snapshot[FOLDER] == "DIR"):
+        return _fail("invalid_plan_artifact", _PRESERVED_DIFFER)
+
+    if check_policy_digest and plan_data.get("policy_digest") != policy_digest:
+        return _fail("plan_policy_mismatch", "Policy digest mismatch between plan and current --policy.")
+
+    target = Path(root).resolve(strict=True)
+    if plan_data["target_root_sha256"] != compute_target_root_sha256(target):
+        return _fail("plan_target_root_mismatch", "Plan target_root_sha256 does not match the chosen target directory.")
+
+    if plan_data["template_digests"] != compute_template_digests():
+        return _fail("stale_plan_templates_changed", "Kit templates changed since the plan was created; re-run plan.")
+
+    live_snapshot = compute_input_snapshot(target)
+    live_layout = inspect_harness_layout(target, kit_root=KIT)
+    if not allow_applied:
+        if plan_snapshot != live_snapshot:
+            return _fail(
+                "stale_plan_inputs_changed",
+                "Target manifests, lockfiles, or guides changed since the plan was created; re-run plan.",
+            )
+    else:
+        if set(plan_snapshot.keys()) != set(live_snapshot.keys()):
+            return _fail(
+                "stale_plan_inputs_changed",
+                "Target manifests, lockfiles, or guides changed since the plan was created; re-run plan.",
+            )
+        gate_present = live_layout["exists"] and not live_layout["bundle_only"]
+        for key, expected_val in plan_snapshot.items():
+            live_val = live_snapshot[key]
+            if key == FOLDER:
+                if bundle_preserved:
+                    folder_ok = live_val == "DIR"
+                else:
+                    # A bundle-only .agent-harness that appeared after planning is drift, not an install.
+                    folder_ok = live_val is None or (live_val == "DIR" and gate_present)
+                if not folder_ok:
+                    return _fail(
+                        "stale_plan_inputs_changed",
+                        "Target manifests, lockfiles, or guides changed since the plan was created; re-run plan.",
+                    )
+            elif key == "AGENTS.md" and "AGENTS.md" in plan_outputs and gate_present:
+                # Post-apply AGENTS.md content is verified explicitly against plan['outputs'] in Step 3.
+                continue
+            elif live_val != expected_val:
+                return _fail(
+                    "stale_plan_inputs_changed",
+                    "Target manifests, lockfiles, or guides changed since the plan was created; re-run plan.",
+                )
 
     requested = [c["id"] for c in checks]
-    live_inventory = inspect_root(root)
-    files = render(root, live_inventory, requested)
-    live_layout = inspect_harness_layout(root, kit_root=KIT)
+    live_inventory = inspect_root(target)
+    if set(requested) - live_inventory["candidates"].keys():
+        return _fail(
+            "stale_plan_checks_changed",
+            "Resolved check commands changed since the plan was created; re-run plan.",
+        )
     live_checks = [{"id": key, "argv": live_inventory["candidates"][key]} for key in requested]
     if live_checks != checks:
-        raise ValueError("Resolved check commands changed since the plan was created; re-run plan.")
+        return _fail(
+            "stale_plan_checks_changed",
+            "Resolved check commands changed since the plan was created; re-run plan.",
+        )
+
+    try:
+        if not allow_applied:
+            files = render(target, live_inventory, requested)
+        else:
+            files = _render_files(live_inventory, requested, include_agents_md="AGENTS.md" not in preserved_paths)
+    except ValueError as exc:
+        return _fail("stale_plan_outputs_changed", str(exc))
+
     live_outputs = {name: _sha256_bytes(contents.encode("utf-8")) for name, contents in sorted(files.items())}
-    if live_outputs != plan_data["outputs"]:
-        raise ValueError("Rendered outputs differ from the reviewed plan; re-run plan.")
-    live_preserved = sorted(
-        (["AGENTS.md"] if "AGENTS.md" not in files else [])
-        + ([BUNDLE_DIR] if live_layout["bundle_only"] else [])
+    if live_outputs != plan_outputs:
+        return _fail(
+            "stale_plan_outputs_changed",
+            "Rendered outputs differ from the reviewed plan; re-run plan.",
+        )
+    if not allow_applied:
+        live_preserved = sorted(
+            (["AGENTS.md"] if "AGENTS.md" not in files else [])
+            + ([BUNDLE_DIR] if live_layout["bundle_only"] else [])
+        )
+        if live_preserved != preserved_paths:
+            return _fail("stale_plan_preserved_paths_changed", _PRESERVED_DIFFER)
+    for rel_path in plan_outputs:
+        try:
+            validate_output_path(target, rel_path)
+        except ValueError as exc:
+            return _fail("invalid_plan_artifact", str(exc))
+
+    return {
+        "valid": True,
+        "reasons": [],
+        "error_message": None,
+        "plan_digest": plan_data["plan_digest"],
+        "checks": checks,
+        "outputs": plan_outputs,
+        "preserved_paths": preserved_paths,
+        "scaffold_only": plan_data["scaffold_only"],
+        "files": files,
+    }
+
+
+def verify_plan_and_render(root, plan_data, policy_digest=None):
+    """Verify exact plan integrity and current inputs before writing any file."""
+    result = validate_plan_artifact(
+        root,
+        plan_data,
+        policy_digest=policy_digest,
+        check_policy_digest=True,
+        allow_applied=False,
     )
-    if live_preserved != plan_data["preserved_paths"]:
-        raise ValueError("Preserved paths differ from the reviewed plan; re-run plan.")
-    return files
+    if not result["valid"]:
+        raise ValueError(result["error_message"])
+    return result["files"]
 
 
 ACTION_ALLOWED_OPTIONS = {
     "assess": frozenset(),
     "plan": frozenset({"check", "scaffold_only", "plan_out", "policy"}),
     "apply": frozenset({"plan", "policy"}),
-    "status": frozenset({"plan", "receipt", "approval", "require_approval", "mandatory_check"}),
+    "status": frozenset({"plan", "policy", "receipt", "approval", "require_approval", "mandatory_check"}),
     "recover": frozenset({"plan", "apply"}),
     "bundle": frozenset({"skill", "apply"}),
     "diagnose": frozenset({"policy"}),
@@ -438,7 +627,7 @@ def build_parser():
     parser.add_argument("--scaffold-only", action="store_true", help="explicitly plan an empty scaffold gate")
     parser.add_argument("--plan-out", type=Path, help="write reviewed plan JSON outside target (for plan)")
     parser.add_argument("--plan", type=Path, help="exact reviewed plan JSON (required for apply, optional for status/recover)")
-    parser.add_argument("--policy", type=Path, help="team policy JSON path (optional for plan/apply)")
+    parser.add_argument("--policy", type=Path, help="team policy JSON path (optional for plan/apply/status)")
     parser.add_argument("--apply", action="store_true", help="authorize file removal during recover")
     parser.add_argument("--receipt", type=Path, help="verify.py receipt JSON path for status")
     parser.add_argument("--approval", type=Path, help="approval JSON path for status")
@@ -568,6 +757,13 @@ def main(argv=None):
     if args.action == "status":
         from tools.lifecycle import derive_adoption_state
 
+        policy_digest = None
+        if args.policy:
+            parsed_pol = parse_policy(args.policy.read_bytes())
+            merged_pol = merge_policies(project_overlay=parsed_pol)
+            if merged_pol["status"] != "OK":
+                raise ValueError("; ".join(merged_pol["errors"]))
+            policy_digest = merged_pol["effective_policy_digest"]
         plan_data = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
         receipt_data = json.loads(args.receipt.read_text(encoding="utf-8")) if args.receipt else None
         approval_data = json.loads(args.approval.read_text(encoding="utf-8")) if args.approval else None
@@ -578,6 +774,9 @@ def main(argv=None):
             approval=approval_data,
             policy_requires_approval=args.require_approval,
             mandatory_checks=args.mandatory_check or None,
+            policy_digest=policy_digest,
+            receipt_path=args.receipt,
+            approval_path=args.approval,
         )
         print(json.dumps(status_data, indent=2))
         return
