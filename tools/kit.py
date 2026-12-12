@@ -31,6 +31,7 @@ GUIDES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".github", ".gitlab-ci.ym
 from tools.installer import install_staged, recover_partial_install, validate_target_root
 from tools.php_discovery import discover_php
 from tools.policy import merge_policies, parse_policy
+from tools.skill_bundle import apply_skill_bundle
 
 
 def regular(path):
@@ -274,9 +275,10 @@ def verify_plan_and_render(root, plan_data, policy_digest=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover"))
+    parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover", "bundle"))
     parser.add_argument("target", type=Path, help="explicit local project directory")
     parser.add_argument("--check", action="append", default=[], help="candidate ID from assess (repeatable)")
+    parser.add_argument("--skill", action="append", default=[], help="skill name to bundle (repeatable, for bundle)")
     parser.add_argument("--scaffold-only", action="store_true", help="explicitly plan an empty scaffold gate")
     parser.add_argument("--plan-out", type=Path, help="write reviewed plan JSON outside target (for plan)")
     parser.add_argument("--plan", type=Path, help="exact reviewed plan JSON (required for apply, optional for status/recover)")
@@ -287,13 +289,21 @@ def main():
     parser.add_argument("--require-approval", action="store_true", help="require policy approval for READY")
     parser.add_argument("--mandatory-check", action="append", default=[], help="mandatory check ID for status")
     args = parser.parse_args()
-    if args.action in ("assess", "status", "recover") and (args.check or args.scaffold_only or args.plan_out):
-        parser.error("--check, --scaffold-only, and --plan-out apply only to plan")
-    if args.action == "apply" and (args.check or args.scaffold_only or args.plan_out or args.apply):
+    if args.action in ("assess", "status", "recover") and (args.check or args.scaffold_only or args.plan_out or args.skill):
+        parser.error("--check, --scaffold-only, --plan-out, and --skill do not apply here")
+    if args.action == "bundle" and (args.check or args.scaffold_only or args.plan_out or args.plan or args.policy):
+        parser.error("bundle accepts --skill and --apply only")
+    if args.action == "apply" and (args.check or args.scaffold_only or args.plan_out or args.apply or args.skill):
         parser.error("apply accepts --plan only; preview changes with plan first")
     root = args.target.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Expected a project directory")
+    if args.action == "bundle":
+        res = apply_skill_bundle(args.target, skills=args.skill or None, apply=args.apply)
+        print(json.dumps(res, indent=2))
+        if res["status"] == "CONFLICT":
+            sys.exit(1)
+        return
     if args.action == "recover":
         root = validate_target_root(args.target, kit_root=KIT)
         plan_data = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
