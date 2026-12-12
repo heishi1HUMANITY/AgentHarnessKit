@@ -5,12 +5,7 @@
   "additionalProperties": false,
   "required": [
     "version",
-    "review_kind",
-    "disposition",
-    "reviewer",
-    "binding",
-    "findings",
-    "read_only_verified"
+    "review_kind"
   ],
   "properties": {
     "version": {"const": 1},
@@ -25,13 +20,14 @@
       "additionalProperties": false,
       "required": ["id", "kind", "context_id", "read_only", "capabilities"],
       "properties": {
-        "id": {"type": "string", "minLength": 1},
+        "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
         "kind": {"type": "string", "enum": ["independent_agent", "human", "self"]},
-        "context_id": {"type": "string", "minLength": 1},
+        "context_id": {"type": "string", "minLength": 1, "pattern": "\\S"},
         "read_only": {"type": "boolean"},
         "capabilities": {
           "type": "array",
-          "items": {"type": "string", "minLength": 1}
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1, "pattern": "\\S"}
         }
       }
     },
@@ -40,11 +36,11 @@
       "additionalProperties": false,
       "required": ["base_sha"],
       "properties": {
-        "base_sha": {"type": "string", "minLength": 1},
-        "plan_digest": {"type": ["string", "null"]},
-        "candidate_digest": {"type": ["string", "null"]},
-        "packet_digest": {"type": ["string", "null"]},
-        "checks_digest": {"type": ["string", "null"]}
+        "base_sha": {"type": "string", "minLength": 1, "pattern": "\\S"},
+        "plan_digest": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"},
+        "candidate_digest": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"},
+        "packet_digest": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"},
+        "checks_digest": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"}
       }
     },
     "findings": {
@@ -63,20 +59,20 @@
           "status"
         ],
         "properties": {
-          "id": {"type": "string", "minLength": 1},
-          "fingerprint": {"type": "string", "minLength": 1},
+          "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+          "fingerprint": {"type": "string", "minLength": 1, "pattern": "\\S"},
           "severity": {"type": "string", "enum": ["blocker", "major", "minor", "note"]},
-          "path": {"type": "string", "minLength": 1},
+          "path": {"type": "string", "minLength": 1, "pattern": "\\S"},
           "line": {"type": ["integer", "null"], "minimum": 1},
-          "evidence": {"type": "string", "minLength": 1},
-          "trigger": {"type": "string", "minLength": 1},
-          "required_action": {"type": "string", "minLength": 1},
+          "evidence": {"type": "string", "minLength": 1, "pattern": "\\S"},
+          "trigger": {"type": "string", "minLength": 1, "pattern": "\\S"},
+          "required_action": {"type": "string", "minLength": 1, "pattern": "\\S"},
           "status": {"type": "string", "enum": ["open", "resolved"]}
         }
       }
     },
     "read_only_verified": {"type": "boolean"},
-    "thread_id": {"type": ["string", "null"]},
+    "thread_id": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"},
     "unanswered_questions": {
       "type": "array",
       "items": {"type": "string"}
@@ -85,5 +81,83 @@
       "type": "array",
       "items": {"type": "string"}
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "not": {
+          "properties": {"reviewer_status": {"const": "unavailable"}},
+          "required": ["reviewer_status"]
+        }
+      },
+      "then": {
+        "required": [
+          "disposition",
+          "reviewer",
+          "binding",
+          "findings",
+          "read_only_verified"
+        ]
+      }
+    },
+    {
+      "if": {
+        "allOf": [
+          {
+            "not": {
+              "properties": {"reviewer_status": {"const": "unavailable"}},
+              "required": ["reviewer_status"]
+            }
+          },
+          {
+            "properties": {"review_kind": {"const": "design"}},
+            "required": ["review_kind"]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "binding": {
+            "required": ["base_sha", "plan_digest"],
+            "properties": {
+              "plan_digest": {"type": "string", "minLength": 1, "pattern": "\\S"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "allOf": [
+          {
+            "not": {
+              "properties": {"reviewer_status": {"const": "unavailable"}},
+              "required": ["reviewer_status"]
+            }
+          },
+          {
+            "properties": {"review_kind": {"enum": ["implementation", "re-review"]}},
+            "required": ["review_kind"]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "binding": {
+            "required": [
+              "base_sha",
+              "candidate_digest",
+              "packet_digest",
+              "checks_digest"
+            ],
+            "properties": {
+              "candidate_digest": {"type": "string", "minLength": 1, "pattern": "\\S"},
+              "packet_digest": {"type": "string", "minLength": 1, "pattern": "\\S"},
+              "checks_digest": {"type": "string", "minLength": 1, "pattern": "\\S"}
+            }
+          }
+        }
+      }
+    }
+  ]
 }
