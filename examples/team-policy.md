@@ -1,6 +1,12 @@
 # Team policy example
 
-Store a reviewed policy in the organization's own workspace. Link it from the target's existing guidance and tell the onboarding agent where to find it. Replace this fictional example with actual team decisions. The CLI does not import policies automatically.
+Store a reviewed policy in the organization's own workspace (see synthetic JSON sample [team-policy.json](team-policy.json) and [team-policy.schema.json](../schemas/team-policy.schema.json)). Link it from the target's existing guidance and tell the onboarding agent where to find it. Replace this fictional example with actual team decisions. The CLI does not import policies automatically unless `--policy` is passed.
+
+## Precedence, exceptions, and human ownership
+
+- **Precedence**: `kit_defaults -> org_baseline -> project_overlay`. A project cannot delete an organization mandatory check or weaken `junit` / `forbid` without an active, non-expired exception approved by the baseline owner.
+- **Exception expiry**: Every exception requires `expires_on` (`YYYY-MM-DD`); expired exceptions fail verification immediately.
+- **Changing requirements**: Update the policy via independent review; `effective_policy_digest` binds the policy to both `plan` and verification results.
 
 ## Checkout service
 

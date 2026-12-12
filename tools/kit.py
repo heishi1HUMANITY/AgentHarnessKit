@@ -30,6 +30,7 @@ GUIDES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".github", ".gitlab-ci.ym
 
 from tools.installer import install_staged, recover_partial_install, validate_target_root
 from tools.php_discovery import discover_php
+from tools.policy import merge_policies, parse_policy
 
 
 def regular(path):
@@ -200,7 +201,7 @@ def compute_input_snapshot(root):
     return snapshot
 
 
-def build_plan_artifact(root, inventory, requested, scaffold_only=False):
+def build_plan_artifact(root, inventory, requested, scaffold_only=False, policy_digest=None):
     """Build a versioned, digest-bound install plan artifact without mutating target."""
     if scaffold_only and requested:
         raise ValueError("--scaffold-only cannot be combined with --check.")
@@ -219,21 +220,31 @@ def build_plan_artifact(root, inventory, requested, scaffold_only=False):
         "outputs": {name: _sha256_bytes(contents.encode("utf-8")) for name, contents in sorted(files.items())},
         "preserved_paths": ["AGENTS.md"] if "AGENTS.md" not in files else [],
     }
+    if policy_digest is not None:
+        body["policy_digest"] = policy_digest
     body["plan_digest"] = _canonical_sha256(body)
     return body, files
 
 
-def verify_plan_and_render(root, plan_data):
+def verify_plan_and_render(root, plan_data, policy_digest=None):
     """Verify exact plan integrity and current inputs before writing any file."""
     required = {
         "version", "kit_version", "target_root_sha256", "template_digests",
         "input_snapshot", "checks", "scaffold_only", "outputs", "preserved_paths", "plan_digest",
     }
-    if not isinstance(plan_data, dict) or set(plan_data.keys()) != required or plan_data.get("version") != 1:
+    optional = {"policy_digest"}
+    if (
+        not isinstance(plan_data, dict)
+        or not required.issubset(plan_data.keys())
+        or (set(plan_data.keys()) - required - optional)
+        or plan_data.get("version") != 1
+    ):
         raise ValueError("Invalid install plan artifact structure.")
     check_copy = {k: v for k, v in plan_data.items() if k != "plan_digest"}
     if _canonical_sha256(check_copy) != plan_data["plan_digest"]:
         raise ValueError("Plan digest mismatch (plan was tampered with).")
+    if plan_data.get("policy_digest") != policy_digest:
+        raise ValueError("Policy digest mismatch between plan and current --policy.")
     if plan_data["target_root_sha256"] != _sha256_bytes(str(root).encode("utf-8")):
         raise ValueError("Plan target_root_sha256 does not match the chosen target directory.")
     if plan_data["template_digests"] != compute_template_digests():
@@ -269,6 +280,7 @@ def main():
     parser.add_argument("--scaffold-only", action="store_true", help="explicitly plan an empty scaffold gate")
     parser.add_argument("--plan-out", type=Path, help="write reviewed plan JSON outside target (for plan)")
     parser.add_argument("--plan", type=Path, help="exact reviewed plan JSON (required for apply, optional for status/recover)")
+    parser.add_argument("--policy", type=Path, help="team policy JSON path (optional for plan/apply)")
     parser.add_argument("--apply", action="store_true", help="authorize file removal during recover")
     parser.add_argument("--receipt", type=Path, help="verify.py receipt JSON path for status")
     parser.add_argument("--approval", type=Path, help="approval JSON path for status")
@@ -308,8 +320,18 @@ def main():
         print(json.dumps(data, indent=2))
         return
     root = validate_target_root(args.target, kit_root=KIT)
+    policy_digest = None
+    if args.policy:
+        parsed_pol = parse_policy(args.policy.read_bytes())
+        merged_pol = merge_policies(project_overlay=parsed_pol)
+        if merged_pol["status"] != "OK":
+            raise ValueError("; ".join(merged_pol["errors"]))
+        policy_digest = merged_pol["effective_policy_digest"]
+
     if args.action == "plan":
-        plan_artifact, files = build_plan_artifact(root, data, args.check, scaffold_only=args.scaffold_only)
+        plan_artifact, files = build_plan_artifact(
+            root, data, args.check, scaffold_only=args.scaffold_only, policy_digest=policy_digest
+        )
         print(f"Target: {root}")
         if "AGENTS.md" not in files:
             print("Existing AGENTS.md preserved. Propose a separate link to the gate if needed.")
@@ -331,7 +353,7 @@ def main():
         if not args.plan:
             raise ValueError("apply requires --plan PATH from a reviewed plan invocation.")
         plan_data = json.loads(args.plan.read_text(encoding="utf-8"))
-        files = verify_plan_and_render(root, plan_data)
+        files = verify_plan_and_render(root, plan_data, policy_digest=policy_digest)
         print(f"Target: {root}")
         print("Plan integrity verified (human authorization remains separate).")
         if "AGENTS.md" not in files:

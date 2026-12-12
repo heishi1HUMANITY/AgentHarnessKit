@@ -54,6 +54,7 @@
       "type": "array",
       "items": {"type": "string"}
     },
+    "policy_digest": {"type": ["string", "null"]},
     "plan_digest": {"type": "string", "minLength": 64, "maxLength": 64}
   }
 }
