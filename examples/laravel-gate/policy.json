@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "mandatory_ids": ["php-lint", "node-build", "laravel-phpunit"],
+  "expected_scope": "laravel-fullstack",
+  "default_skip_policy": "forbid"
+}

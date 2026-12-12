@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "scope": "laravel-fullstack",
+  "checks": [
+    {
+      "id": "php-lint",
+      "argv": ["php", "-l", "app/Http/Controllers/Controller.php"],
+      "kind": "command"
+    },
+    {
+      "id": "node-build",
+      "argv": ["npm", "run", "build"],
+      "kind": "command"
+    },
+    {
+      "id": "laravel-phpunit",
+      "argv": ["php", "artisan", "test", "--log-junit", "build/junit.xml"],
+      "kind": "junit",
+      "report_path": "build/junit.xml",
+      "skip_policy": "forbid"
+    }
+  ]
+}
