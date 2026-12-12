@@ -1,15 +1,32 @@
 ---
 name: independent-review
-description: Review a design, diff or verification receipt against agreed acceptance criteria and distinguish observed failures from untested risks.
+description: Enforceable design review, implementation review, and re-review bound to exact review packets and verification evidence.
 ---
 
 # Independent review
 
-Use a fresh read-only context if available and authorized. Otherwise report that the review is a self-review. Do not represent a second prompt in the same conversation as independent.
+Use a fresh read-only context (independent agent or human reviewer) when available and authorized. Otherwise stop as `reviewer_unavailable` or explicitly mark the result as `self` (which cannot pass an independent review gate). Do not represent a second prompt in the same conversation as independent.
 
-Build the review packet from the user requirement, baseline and candidate identifiers, expected outcomes, relevant file list including new files, actual diff, run evidence and gaps. Exclude the implementer's verdict from the initial assessment. Keep sensitive data local. Inspect the reviewed snapshot without modifying it.
+## Review packet and result schema
 
-1. Check evidence first. Match scope, platform, inputs, revision, exit codes, test discovery and skipped work. Compare changed checks, fixtures and specifications to the baseline. Identify who approved new behavior.
-2. Read the diff and follow affected callers. Try a normal case, a realistic failure and a recovery path. Test the strongest alternative explanation before raising a defect.
-3. For each material finding give the path and line, trigger, consequence, supporting observation and smallest useful regression test. Separate confirmed defects, unanswered questions and residual risk.
-4. Return a disposition for the reviewed snapshot. If evidence is insufficient state what would change the decision. Re-review changed paths and any affected expectations after fixes. A changed snapshot does not inherit approval automatically.
+Build the review packet using `python tools/ticket_flow.py packet ...` (see [review_packet.py](../../tools/review_packet.py)) so raw secrets and the implementer's verdict are excluded automatically.
+
+Record the review disposition in JSON matching [review-result.schema.json](../../schemas/review-result.schema.json) and validate it via [review_gate.py](../../tools/review_gate.py):
+
+```sh
+python tools/ticket_flow.py review validate --result review.json --packet packet.json --author-id author-1 --designer-id designer-1
+python tools/ticket_flow.py review verify --mode affected --module tests.test_review_gate
+python tools/ticket_flow.py review verify --mode full
+```
+
+## Gate rules
+
+1. **Design review (Stage 3)**: Bind `binding.base_sha` and `binding.plan_digest` to the preflight plan. Changes to the plan require a fresh design review.
+2. **First implementation review (Stage 5)**: Reviewer `id` and `context_id` must be independent of both author and designer. Bind `base_sha`, `candidate_digest`, `packet_digest`, and `checks_digest`.
+3. **Fix & re-review (Stages 6–7)**: Use `--mode affected` for fast targeted re-runs, then `--mode full` before final approval. Re-review binds to the updated digests and may preserve `thread_id` for focused follow-up.
+4. **Stall escalation**: If an open `blocker` or `major` finding fingerprint repeats across rounds without resolution, `evaluate_review_gate` returns `ESCALATE_STALLED_FINDING` so the owner can decide.
+5. **Post-approval changes**: Any code or CI-fix commit after approval changes `candidate_digest` and invalidates prior approval until re-reviewed.
+
+## Trust boundary of local records
+
+Local review packet and result JSON files are unprivileged workspace artifacts. Integrity comes from binding digests (`base_sha`, `plan_digest`, `candidate_digest`, `packet_digest`, `checks_digest`), `read_only_verified`, and independent reviewer identity/context checks rather than file permissions.

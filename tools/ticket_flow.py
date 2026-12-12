@@ -26,6 +26,10 @@ from tools.board import (  # noqa: E402
     reconcile_aborted_work,
     sync_board_status,
 )
+from tools.review_gate import (  # noqa: E402
+    evaluate_review_gate,
+    run_verification_loop,
+)
 from tools.review_packet import generate_review_packet, verify_packet_freshness  # noqa: E402
 from tools.triage import (  # noqa: E402
     GitHubTrackerAdapter,
@@ -323,6 +327,41 @@ def cmd_board(args):
     return 0
 
 
+def cmd_review(args):
+    if args.review_action == "validate":
+        result = json.loads(Path(args.result).read_text(encoding="utf-8"))
+        packet = json.loads(Path(args.packet).read_text(encoding="utf-8"))
+        priors = [json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.prior or [])]
+        res = evaluate_review_gate(
+            result,
+            packet,
+            author_id=args.author_id,
+            author_context=args.author_context,
+            designer_id=args.designer_id,
+            designer_context=args.designer_context,
+            prior_results=priors,
+            expected_thread_id=args.thread_id,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["passed"] else (2 if res["status"] == "STOPPED" else 1)
+    if args.review_action == "verify":
+        receipt = run_verification_loop(
+            repo_root=args.repo_root,
+            mode=args.mode,
+            modules=args.module,
+            base_ref=args.base,
+        )
+        rendered = json.dumps(receipt, indent=2, ensure_ascii=False)
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(rendered + "\n", encoding="utf-8")
+        else:
+            print(rendered)
+        return 0 if receipt["status"] == "PASS" else 1
+    raise ValueError(f"Unknown review action: {args.review_action}")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -413,6 +452,25 @@ def build_parser():
             pb.add_argument("--merge-confirmed", action="store_true")
             pb.add_argument("--issue-closed", action="store_true")
 
+    p_rev = sub.add_parser("review", help="Validate independent review gates and run verification loops")
+    rev_sub = p_rev.add_subparsers(dest="review_action", required=True)
+    p_rv = rev_sub.add_parser("validate")
+    p_rv.add_argument("--result", type=Path, required=True)
+    p_rv.add_argument("--packet", type=Path, required=True)
+    p_rv.add_argument("--author-id")
+    p_rv.add_argument("--author-context")
+    p_rv.add_argument("--designer-id")
+    p_rv.add_argument("--designer-context")
+    p_rv.add_argument("--thread-id")
+    p_rv.add_argument("--prior", type=Path, action="append", default=[])
+
+    p_rver = rev_sub.add_parser("verify")
+    p_rver.add_argument("--mode", choices=("affected", "full"), default="full")
+    p_rver.add_argument("--module", action="append", default=[])
+    p_rver.add_argument("--repo-root", type=Path, default=Path.cwd())
+    p_rver.add_argument("--base", default="main")
+    p_rver.add_argument("--out", type=Path)
+
     return parser
 
 
@@ -433,6 +491,8 @@ def main(argv=None):
         return cmd_triage(args)
     if args.command == "board":
         return cmd_board(args)
+    if args.command == "review":
+        return cmd_review(args)
     parser.error(f"Unknown command: {args.command}")
     return 1
 
