@@ -12,12 +12,12 @@ These adapters map a repository's native build and test tools into `.agent-harne
 
 | Stack | Detection & Lockfiles | Wrapper / Workspace | Empty-Test Detector (`require_executed_tests: true`) |
 | --- | --- | --- | --- |
-| **Node** | `package.json`; `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`, `bun.lock*` | `workspaces` reported explicitly | Fails on `0 passing`, `# tests 0`, `NO TESTS RAN`, or missing positive count (`node-build` omits flag) |
-| **Python** | `pyproject.toml`, `requirements.txt`, `setup.cfg`, `pytest.ini`; `uv.lock`, `poetry.lock` | `tests/` + `unittest` or `pytest` | Fails on `Ran 0 tests`, `NO TESTS RAN`, `collected 0 items`, `0 passed` |
-| **Rust** | `Cargo.toml`, `Cargo.lock` (`--locked`) | `[workspace]` (`--workspace`) | Fails on `running 0 tests` |
-| **JVM (Maven/Gradle)** | `pom.xml`, `settings.gradle*`, `build.gradle*` | Prefers `mvnw`/`mvnw.cmd` and `gradlew`/`gradlew.bat` | JUnit XML (`kind: "junit"`) or `Tests run: 0` |
-| **.NET** | `*.sln`, `*.slnx`, `*.csproj`, `*.fsproj` | Single solution or explicit ambiguity | Fails on `Total tests: 0` |
-| **Go** | `go.mod`, `go.sum` | `./...` packages | Fails on `[no test files]` |
+| **Node** | `package.json`; `pnpm-lock.yaml`, `yarn.lock`, `package-lock.json`, `bun.lock*` | `workspaces` reported explicitly | Parses Node `spec` (`ℹ tests`/`ℹ pass`) and TAP (`# tests`/`# pass`) summary blocks, whether chosen by default (TAP on Node 20-22 when stdout is not a TTY, spec on Node 23+) or via `--test-reporter=spec|tap`, Jest/Vitest/Mocha summaries, or JUnit XML; rejects zero-discovered, all-skipped/todo, forbidden skips, and unknown/individual-line output (`node-build` omits flag) |
+| **Python** | `pyproject.toml`, `requirements.txt`, `setup.cfg`, `pytest.ini`; `uv.lock`, `poetry.lock` | `tests/` + `unittest` or `pytest` | Parses `unittest` and `pytest` summary footers; rejects zero-discovered (`NO TESTS RAN` / `collected 0 items` / `deselected`-only), all-skipped, forbidden skips, and unknown output |
+| **Rust** | `Cargo.toml`, `Cargo.lock` (`--locked`) | `[workspace]` (`--workspace`) | Parses `test result:` summary blocks or `running 0 tests`; counts executed vs ignored tests |
+| **JVM (Maven/Gradle)** | `pom.xml`, `settings.gradle*`, `build.gradle*` | Prefers `mvnw`/`mvnw.cmd` and `gradlew`/`gradlew.bat` | JUnit XML (`kind: "junit"`) or Maven Surefire `Tests run:` summary |
+| **.NET** | `*.sln`, `*.slnx`, `*.csproj`, `*.fsproj` | Single solution or explicit ambiguity | Parses `Passed!`/`Failed! - Failed/Passed/Skipped/Total` or legacy `Total tests:` summary |
+| **Go** | `go.mod`, `go.sum` | `./...` packages | Rejects `[no test files]` and `[no tests to run]`; counts anchored `ok`/`FAIL` package summaries |
 | **PHP / Laravel** | `composer.json`, `phpunit.xml*`, `pest.php` | `vendor/bin/pest`, `vendor/bin/phpunit`, `artisan test` | JUnit XML (`kind: "junit"`) |
 
 ## Mixed-stack monorepos and no-Python runtimes

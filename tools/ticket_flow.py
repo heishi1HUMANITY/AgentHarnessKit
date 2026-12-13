@@ -426,6 +426,9 @@ def cmd_review(args):
             mode=args.mode,
             modules=args.module,
             base_ref=args.base,
+            command=args.verify_command,
+            require_executed_tests=not args.build_only,
+            skip_policy=args.skip_policy,
         )
         rendered = json.dumps(receipt, indent=2, ensure_ascii=False)
         if args.out:
@@ -434,7 +437,7 @@ def cmd_review(args):
             out_p.write_text(rendered + "\n", encoding="utf-8")
         else:
             print(rendered)
-        return 0 if receipt["status"] == "PASS" else 1
+        return {"PASS": 0, "FAIL": 1, "NOT_RUN": 2}.get(receipt["status"], 1)
     if args.review_action == "bind-head":
         approval = json.loads(Path(args.approval).read_text(encoding="utf-8"))
         bound = bind_review_approval_to_head(
@@ -610,6 +613,9 @@ def build_parser():
     p_rver.add_argument("--module", action="append", default=[])
     p_rver.add_argument("--repo-root", type=Path, default=Path.cwd())
     p_rver.add_argument("--base", default="main")
+    p_rver.add_argument("--skip-policy", choices=("forbid", "allow_partial"), default="forbid")
+    p_rver.add_argument("--command", dest="verify_command", action="append", default=None)
+    p_rver.add_argument("--build-only", action="store_true")
     p_rver.add_argument("--out", type=Path)
 
     p_rbh = rev_sub.add_parser("bind-head")

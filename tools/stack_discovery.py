@@ -94,7 +94,7 @@ def _discover_dir(base_dir, workspace_rel="."):
                     "unit",
                     [mgr, "run", "test"],
                     lockfile=lockfile,
-                    detector="require_executed_tests: reject 0 passing / # tests 0 / NO TESTS RAN",
+                    detector="require_executed_tests: parse Node spec/TAP summary blocks (or JUnit XML); reject zero/all-skipped/unknown output",
                     tools=(mgr,),
                     tier="ci_verified",
                 )
