@@ -1,12 +1,16 @@
 import json
+import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 from tempfile import mkdtemp
 import unittest
 
-from tools.verify_kit import verify_kit
+from tools.installer import parse_python_invocation
+from tools.verify_kit import FULL_CHECKS, build_parser, verify_kit
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -186,3 +190,169 @@ class VerifyKitTests(unittest.TestCase):
         ok_res = run_cli_check(valid_body)
         self.assertEqual(ok_res["status"], "PASS", ok_res)
         self.assertEqual(ok_res["checks"][0]["checked_commands"], 5, ok_res)
+
+    def _discover_test_count(self, tests_dir):
+        suite = unittest.TestLoader().discover(start_dir=str(tests_dir), pattern="test*.py")
+        return suite.countTestCases()
+
+    def test_full_mode_rejects_filtered_runs_and_ci_command_performs_full_discovery(self):
+        # 1. Multi-module synthetic kit with dynamically derived test inventory
+        root = self._make_synthetic_kit()
+        (root / "tests" / "test_ok.py").unlink()
+        (root / "tests" / "test_alpha.py").write_text(
+            "import unittest\n"
+            "class Alpha(unittest.TestCase):\n"
+            "    def test_a1(self): self.assertEqual(1, 1)\n"
+            "    def test_a2(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (root / "tests" / "test_beta.py").write_text(
+            "import unittest\n"
+            "class Beta(unittest.TestCase):\n"
+            "    def test_b1(self): self.assertEqual(2, 2)\n"
+            "    def test_b2(self): self.assertEqual(3, 3)\n"
+            "    def test_b3(self): self.assertEqual(4, 4)\n",
+            encoding="utf-8",
+        )
+        expected_total = self._discover_test_count(root / "tests")
+        self.assertEqual(expected_total, 5)
+
+        # Full library run discovers all modules dynamically
+        full = verify_kit(repo_root=root, mode="full")
+        self.assertEqual(full["status"], "PASS", full)
+        self.assertEqual(full["mode"], "full")
+        self.assertEqual(full["discovery_mode"], "full")
+        self.assertEqual(full["tests_run"], expected_total)
+        unit_chk = next(c for c in full["checks"] if c["id"] == "unit-tests")
+        self.assertEqual(unit_chk["discovery_mode"], "full")
+        self.assertEqual(unit_chk["modules"], [])
+
+        # Library boundary rejects incompatible --module / modules filters in full mode
+        with self.assertRaisesRegex(ValueError, "mode='full'"):
+            verify_kit(repo_root=root, mode="full", modules=["tests.test_alpha"])
+        with self.assertRaisesRegex(ValueError, "mode='full'"):
+            verify_kit(repo_root=root, mode="full", modules="tests.test_alpha")
+        with self.assertRaises(ValueError):
+            verify_kit(repo_root=root, mode="fast", modules=["   "])
+
+        # Library boundary validates required_checks strictly and marks constrained full runs PARTIAL
+        for bad_req in ("unit-tests", b"unit-tests", [""], ["   "], [123], 42):
+            with self.assertRaises(ValueError, msg=repr(bad_req)):
+                verify_kit(repo_root=root, mode="full", required_checks=bad_req)
+
+        partial_subset = verify_kit(repo_root=root, mode="full", required_checks=["unit-tests", "unit-tests"])
+        self.assertEqual(partial_subset["status"], "PARTIAL", partial_subset)
+        self.assertEqual([c["id"] for c in partial_subset["checks"]], ["unit-tests"])
+        for omitted in FULL_CHECKS:
+            if omitted != "unit-tests":
+                self.assertIn(f"omitted_full_check:{omitted}", partial_subset["missing_evidence"])
+
+        partial_empty = verify_kit(repo_root=root, mode="full", required_checks=[])
+        self.assertEqual(partial_empty["status"], "PARTIAL", partial_empty)
+        for omitted in FULL_CHECKS:
+            self.assertIn(f"omitted_full_check:{omitted}", partial_empty["missing_evidence"])
+
+        fast_empty = verify_kit(repo_root=root, mode="fast", required_checks=[])
+        self.assertEqual(fast_empty["status"], "PARTIAL", fast_empty)
+        self.assertIn("no_checks_requested", fast_empty["missing_evidence"])
+
+        # CLI boundary rejects --mode full --module with exit 2 and writes no --out receipt
+        out_dir = Path(mkdtemp(prefix="kit-vk-out-"))
+        self.addCleanup(shutil.rmtree, out_dir, ignore_errors=True)
+        rejected_out = out_dir / "rejected.json"
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                str(KIT / "tools/verify_kit.py"),
+                "--mode",
+                "full",
+                "--module",
+                "tests.test_alpha",
+                "--repo-root",
+                str(root),
+                "--out",
+                str(rejected_out),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc_bad.returncode, 2, (proc_bad.stdout, proc_bad.stderr))
+        self.assertNotIn('"PASS"', proc_bad.stdout)
+        self.assertFalse(rejected_out.exists())
+
+        # Exact #44 bug repro: PYTHONPATH=tests with --mode full --module test_lifecycle must exit 2
+        repro_env = dict(os.environ, PYTHONPATH=str(KIT / "tests"), PYTHONDONTWRITEBYTECODE="1")
+        proc_repro = subprocess.run(
+            [
+                sys.executable,
+                str(KIT / "tools/verify_kit.py"),
+                "--mode",
+                "full",
+                "--module",
+                "test_lifecycle",
+            ],
+            cwd=str(KIT),
+            env=repro_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc_repro.returncode, 2, (proc_repro.stdout, proc_repro.stderr))
+        self.assertNotIn('"PASS"', proc_repro.stdout)
+
+        # Fast mode remains available for focused module runs
+        proc_fast = subprocess.run(
+            [
+                sys.executable,
+                str(KIT / "tools/verify_kit.py"),
+                "--mode",
+                "fast",
+                "--module",
+                "tests.test_alpha",
+                "--repo-root",
+                str(root),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc_fast.returncode, 0, proc_fast.stderr)
+        fast_data = json.loads(proc_fast.stdout)
+        self.assertEqual(fast_data["status"], "PASS")
+        self.assertEqual(fast_data["mode"], "fast")
+        self.assertEqual(fast_data["discovery_mode"], "filtered")
+        self.assertEqual(fast_data["tests_run"], 2)
+
+        # 2. Verify actual .github/workflows/kit-ci.yml command performs full discovery
+        ci_text = (KIT / ".github/workflows/kit-ci.yml").read_text(encoding="utf-8")
+        ci_runs = [m.group(1).strip() for m in re.finditer(r"^\s*run:\s*(.+)$", ci_text, re.MULTILINE)]
+        verify_cmds = [cmd for cmd in ci_runs if "verify_kit.py" in cmd]
+        self.assertEqual(len(verify_cmds), 1, verify_cmds)
+        tokens = shlex.split(verify_cmds[0], posix=True)
+        inv = parse_python_invocation(tokens)
+        self.assertIsNotNone(inv, verify_cmds[0])
+        mode_kind, script_ref, ci_flags = inv
+        self.assertEqual(mode_kind, "script")
+        self.assertEqual(script_ref.replace("\\", "/"), "tools/verify_kit.py")
+        parsed_ci = build_parser().parse_args(ci_flags)
+        self.assertEqual(parsed_ci.mode, "full")
+        self.assertEqual(parsed_ci.module, [])
+
+        proc_ci = subprocess.run(
+            [sys.executable, str(KIT / "tools/verify_kit.py"), *ci_flags, "--repo-root", str(root)],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc_ci.returncode, 0, proc_ci.stderr)
+        ci_receipt = json.loads(proc_ci.stdout)
+        self.assertEqual(ci_receipt["status"], "PASS")
+        self.assertEqual(ci_receipt["mode"], "full")
+        self.assertEqual(ci_receipt["discovery_mode"], "full")
+        self.assertEqual(ci_receipt["tests_run"], expected_total)
+
+        # Dynamic live kit inventory sanity check (no hardcoded total test count)
+        live_test_files = sorted((KIT / "tests").glob("test_*.py"))
+        self.assertGreater(len(live_test_files), 1)
+        self.assertGreaterEqual(self._discover_test_count(KIT / "tests"), len(live_test_files))

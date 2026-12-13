@@ -15,7 +15,47 @@ if str(KIT) not in sys.path:
     sys.path.insert(0, str(KIT))
 KIT_VERSION = "0.2.0"
 FOLDER = ".agent-harness"
-LOCKFILES = ("pnpm-lock.yaml", "yarn.lock", "package-lock.json", "bun.lock", "bun.lockb", "Cargo.lock")
+LOCKFILES = (
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "package-lock.json",
+    "bun.lock",
+    "bun.lockb",
+    "Cargo.lock",
+    "composer.lock",
+    "uv.lock",
+    "poetry.lock",
+    "go.sum",
+)
+DISCOVERY_INPUTS = (
+    "artisan",
+    "bootstrap/app.php",
+    "tests/Pest.php",
+    "tests/Arch",
+    "tests/Architecture",
+    "vendor",
+    "vendor/bin/sail",
+    "tests",
+    "gradlew",
+    "gradlew.bat",
+    "mvnw",
+    "mvnw.cmd",
+    "pint.json",
+    "phpstan.neon",
+    "phpstan.neon.dist",
+    "psalm.xml",
+    "psalm.xml.dist",
+    ".php-cs-fixer.dist.php",
+    ".php-cs-fixer.php",
+    "deptrac.yaml",
+    "deptrac.yml",
+    "infection.json",
+    "infection.json5",
+    "docker-compose.yml",
+    "compose.yaml",
+    "Dockerfile",
+)
+_IGNORED_NESTED_DIRS = frozenset({"node_modules", "target", "dist", "build", "vendor"})
 MARKERS = {
     "Node": ("package.json",),
     "PHP": ("composer.json", "phpunit.xml", "phpunit.xml.dist", "pest.php"),
@@ -28,10 +68,20 @@ MARKERS = {
 }
 GUIDES = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".github", ".gitlab-ci.yml",
           "azure-pipelines.yml", "Jenkinsfile", "Makefile", "justfile", "scripts", FOLDER)
+_NESTED_DISCOVERY_NAMES = frozenset({
+    *(pat for pats in MARKERS.values() for pat in pats if "*" not in pat),
+    *LOCKFILES,
+    "gradlew",
+    "gradlew.bat",
+    "mvnw",
+    "mvnw.cmd",
+    "tests",
+})
 
 
 from tools.installer import (
     BUNDLE_DIR,
+    _has_symlink_component,
     _is_reparse_or_symlink,
     inspect_harness_layout,
     install_staged,
@@ -49,7 +99,7 @@ def regular(path):
         return stat.S_ISREG(info.st_mode) and not (
             getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         )
-    except FileNotFoundError:
+    except OSError:
         return False
 
 
@@ -190,30 +240,79 @@ def compute_template_digests():
     }
 
 
+def _sha256_file(path):
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _nested_workspace_snapshot_paths(root):
+    nested_paths = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        name = child.name
+        if name.startswith(".") or name in _IGNORED_NESTED_DIRS:
+            continue
+        try:
+            info = child.lstat()
+            if not stat.S_ISDIR(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                continue
+        except OSError:
+            continue
+        if not stacks_at(child):
+            continue
+        try:
+            entries = sorted(child.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for item in entries:
+            iname = item.name
+            if iname in _NESTED_DISCOVERY_NAMES or iname.endswith((".sln", ".slnx", ".csproj", ".fsproj")):
+                nested_paths.append(f"{name}/{iname}")
+    return nested_paths
+
+
 def compute_input_snapshot(root):
-    """Hash relevant manifest, lockfile, and guide presence/contents without leaking raw content."""
+    """Hash relevant manifest, lockfile, discovery input, and guide presence/contents without leaking raw content."""
     relevant = sorted({
         *(pat for pats in MARKERS.values() for pat in pats if "*" not in pat),
         *LOCKFILES,
+        *DISCOVERY_INPUTS,
         *GUIDES,
         *(p.name for p in root.glob("*.sln")),
         *(p.name for p in root.glob("*.slnx")),
         *(p.name for p in root.glob("*.csproj")),
         *(p.name for p in root.glob("*.fsproj")),
+        *_nested_workspace_snapshot_paths(root),
     })
     snapshot = {}
     for name in relevant:
+        if _has_symlink_component(root, name):
+            snapshot[name] = "OTHER"
+            continue
         path = root / name
-        if not os.path.lexists(path):
+        try:
+            exists = os.path.lexists(path)
+        except OSError:
+            exists = False
+        if not exists:
             snapshot[name] = None
         elif regular(path):
-            snapshot[name] = _sha256_bytes(path.read_bytes())
-        elif _is_reparse_or_symlink(path):
-            snapshot[name] = "OTHER"
-        elif path.is_dir():
-            snapshot[name] = "DIR"
+            try:
+                snapshot[name] = _sha256_file(path)
+            except OSError:
+                snapshot[name] = "OTHER"
         else:
-            snapshot[name] = "OTHER"
+            try:
+                snapshot[name] = "DIR" if path.is_dir() else "OTHER"
+            except OSError:
+                snapshot[name] = "OTHER"
     return snapshot
 
 
