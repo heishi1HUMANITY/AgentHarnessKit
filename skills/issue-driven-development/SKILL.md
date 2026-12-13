@@ -37,7 +37,7 @@ For offline or provider-neutral testing, pass `--fixture <path>` instead of `--g
 
 ## Nine-stage delivery contract
 
-Track progress in a local state file outside the repository working tree (e.g. a temporary or scratch path) using `python tools/ticket_flow.py run ...`. Skipping a required review, changing reviewed inputs without re-review, or skipping required CI blocks advancement.
+Track progress in a local state file outside the repository working tree (e.g. a temporary or scratch path) using `python tools/ticket_flow.py run init --state /tmp/issue-13-state.json --issue 13` (followed by `run advance`, `run status`, `run resume`, and `run validate`). Skipping a required review, changing reviewed inputs without re-review, or skipping required CI blocks advancement.
 
 1. **`select` — Select ready work and delivery mode**:
    Run `next` (or `next --issue N` / `next --wave`). Confirm `complete: true`, no cycles, and `status == "READY"`. If `BLOCKED`, report exact blockers (`open`, `in_progress`, `missing`, `checkpoint`) and the next valid action, then stop.

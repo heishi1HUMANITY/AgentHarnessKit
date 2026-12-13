@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 from pathlib import Path
+import re
 import sys
 
 KIT = Path(__file__).resolve().parents[1]
@@ -638,6 +641,60 @@ def build_parser():
     p_dc.add_argument("--apply", action="store_true")
 
     return parser
+
+
+_INT_PLACEHOLDER_RE = re.compile(r"^<[A-Za-z0-9_.-]+>$")
+
+
+def _normalize_doc_int_placeholders(argv):
+    """Replace documentation placeholders like '<N>' strictly for int-typed '--issue' values."""
+    normalized = []
+    tokens = list(argv)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--issue" and i + 1 < len(tokens) and _INT_PLACEHOLDER_RE.match(tokens[i + 1]):
+            normalized.extend(["--issue", "1"])
+            i += 2
+            continue
+        if tok.startswith("--issue="):
+            val = tok.split("=", 1)[1]
+            if _INT_PLACEHOLDER_RE.match(val):
+                normalized.append("--issue=1")
+                i += 1
+                continue
+        normalized.append(tok)
+        i += 1
+    return normalized
+
+
+def validate_cli_invocation(argv):
+    """Pure static validation of a ticket_flow.py CLI invocation against the real argparse parser."""
+    parser = build_parser()
+    buf = io.StringIO()
+    normalized = _normalize_doc_int_placeholders(argv)
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            args = parser.parse_args(normalized)
+    except SystemExit as exc:
+        if exc.code == 0:
+            return {"valid": True, "errors": []}
+        lines = [line.strip() for line in buf.getvalue().splitlines() if line.strip()]
+        return {"valid": False, "errors": [lines[-1] if lines else f"argparse exited with code {exc.code}"]}
+
+    errors = []
+    if args.command == "next" and args.issue is not None and args.wave:
+        errors.append("--issue and --wave cannot be combined.")
+    elif args.command == "run" and args.run_action == "advance":
+        if args.repo_root is None and (args.base is not None or args.plan is not None or args.checks is not None):
+            errors.append("--base, --plan, and --checks require --repo-root for live packet freshness verification.")
+    elif args.command == "review" and args.review_action == "validate":
+        if args.repo_root is None and (args.base is not None or args.plan is not None or args.checks is not None):
+            errors.append("--base, --plan, and --checks require --repo-root for live packet freshness verification.")
+    elif args.command == "review" and args.review_action == "verify":
+        if args.mode == "affected" and not args.module:
+            errors.append("affected mode requires at least one test module.")
+    return {"valid": not errors, "errors": errors}
 
 
 def main(argv=None):

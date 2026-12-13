@@ -10,11 +10,16 @@ import re
 from tools.installer import BUNDLE_DIR, inspect_skill_bundle, validate_output_path, validate_target_root
 
 KIT = Path(__file__).resolve().parents[1]
+PORTABLE_BUNDLE_SUFFIXES = frozenset({".md", ".json", ".yml", ".yaml", ".txt"})
 DEFAULT_BUNDLE_SKILLS = (
     "project-assessment",
     "verification-gate",
     "harness-audit",
     "harness-improvement",
+)
+_PY_INVOCATION_RE = re.compile(
+    r'(\b(?:python(?:3(?:\.\d+)?)?|py|\{python\})(?:\s+(?:-(?:[BEIOPSsuvbqid]|OO|bb)|-[XW](?:\s+\S+|\S+)))*)'
+    r'\s+(?:"([^"\n]+\.py)"|([^\s`\'"\)\]\,;]+\.py))(?=\s|`|$|[.,;:\'"\)\]])'
 )
 
 
@@ -22,8 +27,61 @@ def _sha256_text(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _rewrite_kit_python_invocations(text):
+    """Rewrite unprefixed kit-relative Python script commands in bundled Markdown to '<KIT>/<rel>'."""
+    def _replace(match):
+        prefix = match.group(1)
+        raw_script = match.group(2) if match.group(2) is not None else match.group(3)
+        norm = raw_script.replace("\\", "/")
+        if norm.startswith("./"):
+            norm = norm[2:]
+        if (
+            not norm
+            or norm.startswith("/")
+            or norm.startswith("<")
+            or norm.startswith(".agent-harness/")
+            or ".." in Path(norm).parts
+        ):
+            return match.group(0)
+        candidate = (KIT / norm).resolve()
+        if candidate.is_file() and candidate.is_relative_to(KIT) and candidate.suffix.lower() == ".py":
+            rel_posix = candidate.relative_to(KIT).as_posix()
+            return f'{prefix} "<KIT>/{rel_posix}"'
+        return match.group(0)
+
+    return _PY_INVOCATION_RE.sub(_replace, text)
+
+
+def _transform_bundled_markdown(cur, raw):
+    """Rewrite non-portable kit links and local script invocations; return (transformed_text, portable_targets)."""
+    discovered = []
+
+    def _replace_link(match):
+        label, link = match.group(1), match.group(2)
+        if "://" in link or link.startswith("#"):
+            return match.group(0)
+        link_path = link.partition("#")[0]
+        if not link_path:
+            return match.group(0)
+        target = (cur.parent / link_path).resolve()
+        if not target.is_file() or not target.is_relative_to(KIT):
+            return match.group(0)
+        t_rel = target.relative_to(KIT).as_posix()
+        if target.suffix.lower() not in PORTABLE_BUNDLE_SUFFIXES:
+            cleaned_label = label.strip("` ")
+            if cleaned_label in {target.name, t_rel}:
+                return f"`<KIT>/{t_rel}`"
+            return f"{label} (`<KIT>/{t_rel}`)"
+        discovered.append(target)
+        return match.group(0)
+
+    rewritten = re.sub(r"(?<!!)\[([^\]]+)\]\(([^)]+)\)", _replace_link, raw)
+    rewritten = _rewrite_kit_python_invocations(rewritten)
+    return rewritten, discovered
+
+
 def _collect_transitive_files(skills):
-    """Collect selected SKILL.md files and all transitive local relative references inside KIT."""
+    """Collect selected SKILL.md files and portable transitive references inside KIT (never Python modules)."""
     queue = []
     for name in skills:
         skill_path = (KIT / "skills" / name / "SKILL.md").resolve()
@@ -34,20 +92,21 @@ def _collect_transitive_files(skills):
     collected = {}
     while queue:
         cur = queue.pop(0)
+        if cur.suffix.lower() not in PORTABLE_BUNDLE_SUFFIXES:
+            continue
         rel = cur.relative_to(KIT).as_posix()
         if rel in collected:
             continue
         raw = cur.read_text(encoding="utf-8")
-        collected[rel] = raw
         if cur.suffix.lower() == ".md":
-            for link in re.findall(r"\]\(([^)]+)\)", raw):
-                if "://" in link or link.startswith("#"):
-                    continue
-                target = (cur.parent / link.partition("#")[0]).resolve()
-                if target.is_file() and target.is_relative_to(KIT):
-                    t_rel = target.relative_to(KIT).as_posix()
-                    if t_rel not in collected:
-                        queue.append(target)
+            transformed, targets = _transform_bundled_markdown(cur, raw)
+            collected[rel] = transformed
+            for target in targets:
+                t_rel = target.relative_to(KIT).as_posix()
+                if t_rel not in collected:
+                    queue.append(target)
+        else:
+            collected[rel] = raw
     return collected
 
 
@@ -63,6 +122,11 @@ def _render_index_md(skills):
     for name in skills:
         lines.append(f"- [{name}](skills/{name}/SKILL.md)")
     lines.extend([
+        "",
+        "## Running CLI tools vs. Python-free sessions",
+        "",
+        "- **External-kit CLI sessions**: This bundle intentionally ships portable Markdown guidance, patterns, and JSON schemas only (no copied Python tools). Run CLI helpers (`assess`, `plan`, `apply`, `status`, `diagnose`, `upgrade-plan`, `upgrade`) from a separate AgentHarnessKit checkout via `python \"<KIT>/tools/kit.py\" ...`.",
+        "- **Python-free target sessions**: Follow the bundled skills, `patterns/gate.md`, and `schemas/` directly with the target project's native build and test runner without requiring Python or an external kit checkout.",
         "",
         "## Quick-start prompts",
         "",

@@ -9,7 +9,7 @@ Use a fresh read-only context (independent agent or human reviewer) when availab
 
 ## Review packet and result schema
 
-Build the review packet using `python tools/ticket_flow.py packet ...` (see [review_packet.py](../../tools/review_packet.py)) so raw secrets and the implementer's verdict are excluded automatically.
+Build the review packet using `python tools/ticket_flow.py packet --repo-root . --issue 13 --base main --criteria "<criterion>" --out "<OUTSIDE/packet.json>"` (see [review_packet.py](../../tools/review_packet.py)) so raw secrets and the implementer's verdict are excluded automatically.
 
 Record the review disposition in JSON matching [review-result.schema.json](../../schemas/review-result.schema.json) and validate it via [review_gate.py](../../tools/review_gate.py):
 
