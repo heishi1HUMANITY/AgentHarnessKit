@@ -390,7 +390,8 @@ class StackAdapterTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        for reporter_flag, expected_reporter in ((None, "node_spec"), ("--test-reporter=tap", "node_tap")):
+        # Pin the reporter explicitly: Node 20-22 default to TAP when stdout is not a TTY, Node 23+ default to spec.
+        for reporter_flag, expected_reporter in (("--test-reporter=spec", "node_spec"), ("--test-reporter=tap", "node_tap")):
             def make_argv(filename):
                 argv = [node_bin, "--test"]
                 if reporter_flag:
@@ -438,13 +439,13 @@ class StackAdapterTests(unittest.TestCase):
                 )
                 self.assertEqual(row["partial_skips"], exp_counts[1] > 0 and exp_counts[2] > 0)
 
-        # Real Node default spec reporter with ANSI colors enabled (FORCE_COLOR=1)
+        # Real Node spec reporter with ANSI colors enabled (FORCE_COLOR=1)
         (proj / ".agent-harness/checks.json").write_text(
             json.dumps({
                 "version": 2,
                 "checks": [{
                     "id": "node-color",
-                    "argv": [node_bin, "--test", "pass.test.mjs"],
+                    "argv": [node_bin, "--test", "--test-reporter=spec", "pass.test.mjs"],
                     "require_executed_tests": True,
                 }],
             }),

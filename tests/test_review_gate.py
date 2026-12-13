@@ -938,7 +938,8 @@ class ReviewGateTests(unittest.TestCase):
                 "import test from 'node:test';\ntest('sk', { skip: true }, () => {});\n",
                 encoding="utf-8",
             )
-            node_ok = run_verification_loop(root, base_ref="main", command=[node_bin, "--test", "ok.test.mjs"])
+            # Spec pinned explicitly: Node 20-22 default to TAP when stdout is not a TTY, Node 23+ default to spec.
+            node_ok = run_verification_loop(root, base_ref="main", command=[node_bin, "--test", "--test-reporter=spec", "ok.test.mjs"])
             self.assertEqual(node_ok["status"], "PASS")
             self.assertEqual(node_ok["reporter"], "node_spec")
             self.assertEqual(node_ok["tests_executed"], 1)
@@ -946,6 +947,7 @@ class ReviewGateTests(unittest.TestCase):
             node_zero = run_verification_loop(root, base_ref="main", command=[node_bin, "--test", "zero.test.mjs"])
             self.assertEqual(node_zero["status"], "FAIL")
             self.assertEqual(node_zero["reason"], "zero_tests_discovered")
+            self.assertIn(node_zero["reporter"], ("node_spec", "node_tap"))
 
             node_skip = run_verification_loop(root, base_ref="main", command=[node_bin, "--test", "--test-reporter=tap", "skip.test.mjs"])
             self.assertEqual(node_skip["status"], "FAIL")
@@ -960,6 +962,8 @@ class ReviewGateTests(unittest.TestCase):
             )
             self.assertEqual(cli_node_ok["status"], "PASS")
             self.assertEqual(cli_node_ok["tests_executed"], 1)
+            # Default reporter differs by Node version; either summary format must be counted.
+            self.assertIn(cli_node_ok["reporter"], ("node_spec", "node_tap"))
         else:
             sys.stderr.write("[test_review_gate] explicit gap: Node >= v20 unavailable; skipped live node --test command check.\n")
 

@@ -221,7 +221,12 @@ class VerificationEvidenceTests(unittest.TestCase):
             {"id": "unknown", "argv": ["{python}", "-c", "print('unrecognized')"], "require_executed_tests": True},
             {
                 "id": "nonzero-pass",
-                "argv": ["{python}", "-c", "print('ℹ tests 1\\nℹ pass 1'); raise SystemExit(1)"],
+                # Write UTF-8 bytes directly so the child behaves the same under any console code page (e.g. cp1252).
+                "argv": [
+                    "{python}", "-c",
+                    "import sys; sys.stdout.buffer.write('\\u2139 tests 1\\n\\u2139 pass 1\\n'.encode('utf-8')); "
+                    "sys.stdout.flush(); raise SystemExit(1)",
+                ],
                 "require_executed_tests": True,
             },
         ]
@@ -372,3 +377,25 @@ class VerificationEvidenceTests(unittest.TestCase):
         for bad_sp in (None, "", "ignore"):
             with self.assertRaises(ValueError):
                 tpl_mod._inspect_junit(jpath, None, bad_sp)
+
+    def test_gate_sources_stay_ascii_and_plan_prints_under_legacy_code_page(self):
+        # kit.py plan prints templates/verify.py as a diff; non-ASCII source breaks cp1252 consoles (Windows CI).
+        for rel in ("templates/verify.py", "tools/review_gate.py"):
+            data = (KIT / rel).read_bytes()
+            try:
+                data.decode("ascii")
+            except UnicodeDecodeError as exc:
+                self.fail(f"{rel} must stay ASCII-only: {exc}")
+
+        target = Path(mkdtemp(prefix="kit-cp1252-"))
+        self.addCleanup(_rmtree_readonly, target)
+        plan_path = target.parent / f"{target.name}-plan.json"
+        self.addCleanup(lambda: plan_path.unlink() if plan_path.exists() else None)
+        env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+        proc = subprocess.run(
+            [sys.executable, str(KIT / "tools/kit.py"), "plan", str(target), "--scaffold-only", "--plan-out", str(plan_path)],
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("cp1252", errors="replace"))
+        self.assertIn(b"+++ .agent-harness/verify.py", proc.stdout)

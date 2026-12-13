@@ -192,8 +192,10 @@ def _resolve_argv(raw_argv):
 
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# Node spec reporter info mark (U+2139); kept as an escape so this source stays ASCII-only.
+_NODE_SPEC_MARK = "\u2139"
 _NODE_SUMMARY_LINE_RE = re.compile(
-    r"^[ \t]*(ℹ\ufe0f?|#)[ \t]+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)[ \t]+(\d+(?:\.\d+)?)[ \t]*$"
+    r"^[ \t]*(\u2139\ufe0f?|#)[ \t]+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)[ \t]+(\d+(?:\.\d+)?)[ \t]*$"
 )
 _UNITTEST_SUMMARY_RE = re.compile(
     r"^-{10,}[ \t]*\nRan (\d+) tests? in [0-9.]+s[ \t]*\n(?:[ \t]*\n)*(OK|FAILED|NO TESTS RAN)(?:[ \t]*\(([^)\n]+)\))?[ \t]*$",
@@ -311,7 +313,7 @@ def _parse_node_summary(lines_offsets):
             if key != "duration_ms" and "." in val_str:
                 flush()
                 continue
-            norm_prefix = "ℹ" if raw_prefix.startswith("ℹ") else "#"
+            norm_prefix = _NODE_SPEC_MARK if raw_prefix.startswith(_NODE_SPEC_MARK) else "#"
             current.append((norm_prefix, key, val_str, end_pos))
         else:
             flush()
@@ -331,7 +333,7 @@ def _parse_node_summary(lines_offsets):
         return (block_end, _unrecognized_result())
     if accounted < tests and (failed + cancelled) == 0:
         return (block_end, _unrecognized_result())
-    reporter = "node_spec" if prefix == "ℹ" else "node_tap"
+    reporter = "node_spec" if prefix == _NODE_SPEC_MARK else "node_tap"
     return (
         block_end,
         {
