@@ -5,7 +5,7 @@ import argparse
 import ast
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
@@ -15,6 +15,12 @@ import zipfile
 KIT = Path(__file__).resolve().parents[1]
 if str(KIT) not in sys.path:
     sys.path.insert(0, str(KIT))
+
+from tools.installer import (  # noqa: E402
+    extract_markdown_code_snippets,
+    parse_python_invocation,
+    split_shell_commands,
+)
 
 EXPECTED_ARCHIVE_FILES = (
     "AGENTS.md",
@@ -131,6 +137,76 @@ def _check_skills_and_links(root):
     return {"id": "skills-and-links", "status": "PASS" if not errors else "FAIL", "errors": errors}
 
 
+def _cli_example_doc_paths(root):
+    docs = []
+    for name in ("README.md", "AGENTS.md"):
+        cand = root / name
+        if cand.is_file():
+            docs.append(cand)
+    for folder, pattern in (("docs", "*.md"), ("patterns", "*.md"), ("skills", "*/SKILL.md")):
+        base = root / folder
+        if base.is_dir():
+            for path in sorted(base.glob(pattern)):
+                if path.is_file() and not any(part in EXCLUDED_ARCHIVE_PARTS for part in path.relative_to(root).parts):
+                    docs.append(path)
+    return docs
+
+
+def _check_cli_examples(root):
+    from tools.kit import validate_cli_invocation as validate_kit_cli
+    from tools.ticket_flow import validate_cli_invocation as validate_ticket_flow_cli
+
+    errors = []
+    checked_commands = 0
+    for doc in _cli_example_doc_paths(root):
+        rel = doc.relative_to(root).as_posix()
+        try:
+            text = doc.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{rel}: unreadable Markdown ({exc})")
+            continue
+        for lineno, snippet, _kind in extract_markdown_code_snippets(text):
+            try:
+                commands = split_shell_commands(snippet)
+            except ValueError as exc:
+                if re.search(r"(?:^|[/\\\"\s])(?:kit|ticket_flow)\.py\b", snippet):
+                    errors.append(f"{rel}:{lineno}: malformed CLI quoting ({exc}): {snippet}")
+                continue
+            for cmd in commands:
+                inv = parse_python_invocation(cmd)
+                if inv is None:
+                    continue
+                mode, target_ref, argv = inv
+                cli_name = None
+                if mode == "script":
+                    base = PurePosixPath(target_ref.replace("\\", "/")).name
+                    if base == "kit.py":
+                        cli_name = "kit.py"
+                    elif base == "ticket_flow.py":
+                        cli_name = "ticket_flow.py"
+                elif mode == "module":
+                    if target_ref == "tools.kit":
+                        cli_name = "kit.py"
+                    elif target_ref == "tools.ticket_flow":
+                        cli_name = "ticket_flow.py"
+                if cli_name is None:
+                    continue
+                checked_commands += 1
+                res = validate_kit_cli(argv) if cli_name == "kit.py" else validate_ticket_flow_cli(argv)
+                if not res["valid"]:
+                    detail = "; ".join(res["errors"])
+                    errors.append(f"{rel}:{lineno}: invalid {cli_name} invocation ({detail}): {snippet}")
+
+    if checked_commands == 0:
+        errors.append("No kit.py or ticket_flow.py CLI examples found in scoped documentation")
+    return {
+        "id": "cli-examples",
+        "status": "PASS" if not errors else "FAIL",
+        "checked_commands": checked_commands,
+        "errors": errors,
+    }
+
+
 def _check_schemas(root):
     errors = []
     schemas = sorted((root / "schemas").glob("*.json"))
@@ -230,9 +306,9 @@ def verify_kit(repo_root=None, mode="full", modules=None, required_checks=None):
         raise ValueError(f"Unsupported mode: {mode}")
 
     expected = (
-        ["unit-tests", "skills-and-links", "schemas", "stdlib-only", "demo", "clean-archive"]
+        ["unit-tests", "skills-and-links", "cli-examples", "schemas", "stdlib-only", "demo", "clean-archive"]
         if mode == "full"
-        else ["unit-tests", "skills-and-links", "schemas", "stdlib-only"]
+        else ["unit-tests", "skills-and-links", "cli-examples", "schemas", "stdlib-only"]
     )
     if required_checks:
         expected = list(required_checks)
@@ -241,6 +317,7 @@ def verify_kit(repo_root=None, mode="full", modules=None, required_checks=None):
     runners = {
         "unit-tests": lambda: _run_unit_tests(root, modules=modules),
         "skills-and-links": lambda: _check_skills_and_links(root),
+        "cli-examples": lambda: _check_cli_examples(root),
         "schemas": lambda: _check_schemas(root),
         "stdlib-only": lambda: _check_stdlib_only(root),
         "demo": lambda: _check_demo(root),

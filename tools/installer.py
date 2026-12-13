@@ -1,12 +1,15 @@
 """Path confinement, staged atomic-style installation, and safe partial-install recovery."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import stat
+import sys
 
 KIT = Path(__file__).resolve().parents[1]
 FOLDER = ".agent-harness"
@@ -64,31 +67,404 @@ def _has_symlink_component(root, rel_posix):
     return False
 
 
+_PYTHON_BOOL_FLAGS = frozenset(
+    {"-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-s", "-u", "-v", "-b", "-bb", "-q", "-i", "-d"}
+)
+_PYTHON_VALUE_FLAGS = frozenset({"-X", "-W"})
+_PYTHON_LAUNCHER_RE = re.compile(r"^(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?|\{python\})$", re.IGNORECASE)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|"})
+_REDIR_OPS = frozenset({">", ">>", "<", "1>", "1>>", "2>", "2>>", "&>", "&>>", "<&", ">&"})
+_ATTACHED_REDIR_RE = re.compile(r"^(?:[0-9]*>>?|[0-9]*<&|[0-9]*>&|&>>?).+$")
+_DIRECT_BUNDLE_PY_RE = re.compile(r"(?:\./)?\.agent-harness/kit/[A-Za-z0-9_./-]+\.py\b")
+
+
+def _flush_fenced_lines(block_lines):
+    """Join shell backslash continuations inside a fenced code block into logical lines."""
+    out = []
+    acc = ""
+    start_no = None
+    for lineno, raw_line in block_lines:
+        stripped = raw_line.strip()
+        if not acc:
+            if not stripped or stripped.startswith("#"):
+                continue
+            start_no = lineno
+            piece = stripped
+        else:
+            piece = stripped
+        if piece.endswith("\\") and not piece.endswith("\\\\"):
+            acc = f"{acc} {piece[:-1].rstrip()}".strip() if acc else piece[:-1].rstrip()
+        else:
+            combined = f"{acc} {piece}".strip() if acc else piece
+            if combined and not combined.startswith("#"):
+                out.append((start_no, combined, "fence"))
+            acc = ""
+            start_no = None
+    if acc:
+        out.append((start_no, acc, "fence"))
+    return out
+
+
+def extract_markdown_code_snippets(text):
+    """Extract (lineno, snippet, kind) from fenced code blocks and non-fenced inline code spans."""
+    snippets = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    block_lines = []
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not in_fence:
+            fence_m = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+            if fence_m:
+                in_fence = True
+                fence_char = fence_m.group(1)[0]
+                fence_len = len(fence_m.group(1))
+                block_lines = []
+                continue
+            idx = 0
+            n = len(line)
+            while idx < n:
+                if line[idx] == "`":
+                    ticks = 0
+                    while idx + ticks < n and line[idx + ticks] == "`":
+                        ticks += 1
+                    delim = "`" * ticks
+                    end = line.find(delim, idx + ticks)
+                    if end != -1:
+                        span = line[idx + ticks : end].strip()
+                        if span:
+                            snippets.append((lineno, span, "inline"))
+                        idx = end + ticks
+                        continue
+                    idx += ticks
+                else:
+                    idx += 1
+        else:
+            if re.match(r"^\s*" + re.escape(fence_char) + r"{" + str(fence_len) + r",}\s*$", line):
+                snippets.extend(_flush_fenced_lines(block_lines))
+                in_fence = False
+                block_lines = []
+            else:
+                block_lines.append((lineno, line))
+    if in_fence and block_lines:
+        snippets.extend(_flush_fenced_lines(block_lines))
+    return snippets
+
+
+def _strip_shell_redirections(tokens):
+    """Remove shell redirection operators and target filenames while preserving <placeholder> args."""
+    cleaned = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in _REDIR_OPS:
+            if i + 1 < n and tokens[i + 1] == "&" and i + 2 < n and tokens[i + 2].isdigit():
+                i += 3
+            elif i + 1 < n:
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok == "&" and i + 1 < n and tokens[i + 1].startswith(">"):
+            if tokens[i + 1] in (">", ">>") and i + 2 < n:
+                i += 3
+            else:
+                i += 2
+            continue
+        if _ATTACHED_REDIR_RE.match(tok):
+            i += 1
+            continue
+        if tok.startswith("<") and len(tok) > 1 and ">" not in tok:
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned
+
+
+def split_shell_commands(snippet):
+    """Tokenize a shell command line into cleaned command argv lists, preserving <placeholder> args."""
+    cleaned_line = re.sub(r"^(?:\$|PS>|>)+\s+", "", snippet.strip())
+    if not cleaned_line:
+        return []
+    lexer = shlex.shlex(cleaned_line, posix=True, punctuation_chars=";|&")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    raw_tokens = list(lexer)
+    segments = []
+    current = []
+    for tok in raw_tokens:
+        if tok in _SHELL_SEPARATORS:
+            if current:
+                cleaned = _strip_shell_redirections(current)
+                if cleaned:
+                    segments.append(cleaned)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        cleaned = _strip_shell_redirections(current)
+        if cleaned:
+            segments.append(cleaned)
+    return segments
+
+
+def parse_python_invocation(tokens):
+    """Parse a Python CLI command token list into ('script'|'module', target_ref, argv) or None."""
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return None
+    head = tokens[idx]
+    head_name = PurePosixPath(head.replace("\\", "/")).name
+    if _PYTHON_LAUNCHER_RE.match(head_name):
+        idx += 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "-c":
+                return None
+            if tok == "-m":
+                if idx + 1 < len(tokens):
+                    return ("module", tokens[idx + 1], tokens[idx + 2 :])
+                return None
+            if tok in _PYTHON_BOOL_FLAGS:
+                idx += 1
+                continue
+            if tok in _PYTHON_VALUE_FLAGS:
+                idx += 2
+                continue
+            if (tok.startswith("-X") or tok.startswith("-W")) and len(tok) > 2:
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return ("script", tok, tokens[idx + 1 :])
+        return None
+    if len(tokens) - idx >= 2 and head_name in {"kit.py", "ticket_flow.py"}:
+        return ("script", head, tokens[idx + 1 :])
+    return None
+
+
 def _walk_link_components_symlink_free(start_dir, link_path, boundary_dir):
-    """Verify a relative Markdown link has no symlink/reparse components and stays inside boundary_dir."""
+    """Verify a relative Markdown link has no symlink/reparse components and never leaves boundary_dir."""
     if not isinstance(link_path, str) or not link_path or "\0" in link_path:
         return False, None
     raw = Path(link_path)
     if raw.is_absolute() or raw.drive or raw.root:
         return False, None
-    cur = start_dir
-    if _is_reparse_or_symlink(cur):
+    boundary = Path(boundary_dir).resolve()
+    cur = Path(start_dir)
+    if _is_reparse_or_symlink(cur) or not cur.is_relative_to(boundary):
         return False, None
     for part in raw.parts:
         if part == ".":
             continue
         if part == "..":
+            if cur == boundary or not cur.is_relative_to(boundary):
+                return False, None
             cur = cur.parent
-            if _is_reparse_or_symlink(cur):
+            if not cur.is_relative_to(boundary) or _is_reparse_or_symlink(cur):
                 return False, None
         else:
             cur = cur / part
             if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
                 return False, None
     resolved = cur.resolve()
-    if not resolved.is_relative_to(boundary_dir) or not resolved.exists() or _is_reparse_or_symlink(resolved):
+    if not resolved.is_relative_to(boundary) or not resolved.exists() or _is_reparse_or_symlink(resolved):
         return False, None
     return True, resolved
+
+
+def _resolve_module_in_bundle(parts, search_root, bundle_root):
+    """Resolve a dotted Python module path strictly inside bundle_root without following symlinks."""
+    if not parts or not all(_is_safe_single_segment(p) for p in parts):
+        return None
+    boundary = Path(bundle_root).resolve()
+    cur = Path(search_root)
+    if _is_reparse_or_symlink(cur) or not cur.is_relative_to(boundary):
+        return None
+    for seg in parts[:-1]:
+        cur = cur / seg
+        if not os.path.lexists(cur) or _is_reparse_or_symlink(cur) or not cur.is_dir():
+            return None
+        if not cur.resolve().is_relative_to(boundary):
+            return None
+    leaf = parts[-1]
+    py_cand = cur / f"{leaf}.py"
+    if os.path.lexists(py_cand) and not _is_reparse_or_symlink(py_cand) and _is_regular_file(py_cand):
+        if py_cand.resolve().is_relative_to(boundary):
+            return "module"
+    dir_cand = cur / leaf
+    if os.path.lexists(dir_cand) and not _is_reparse_or_symlink(dir_cand) and dir_cand.is_dir():
+        if dir_cand.resolve().is_relative_to(boundary):
+            init_cand = dir_cand / "__init__.py"
+            if os.path.lexists(init_cand) and not _is_reparse_or_symlink(init_cand) and _is_regular_file(init_cand):
+                if init_cand.resolve().is_relative_to(boundary):
+                    return "module"
+            return "namespace_dir"
+    return None
+
+
+def _check_from_import_target(parts, names, search_root, bundle_root):
+    kind = _resolve_module_in_bundle(parts, search_root, bundle_root)
+    if kind == "module":
+        return True
+    if kind == "namespace_dir":
+        if not names or any(alias.name == "*" for alias in names):
+            return False
+        return all(_resolve_module_in_bundle([*parts, alias.name], search_root, bundle_root) == "module" for alias in names)
+    return False
+
+
+def _check_bundled_python_file(py_file, bundle_root, root):
+    """Statically verify a bundled Python file's syntax and imports resolve to stdlib or bundle_root."""
+    rel_py = py_file.relative_to(root).as_posix()
+    errors = []
+    try:
+        source = py_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"Unreadable bundled Python file {rel_py}: {exc}"]
+    try:
+        tree = ast.parse(source, filename=str(py_file))
+    except SyntaxError as exc:
+        return [f"Unimportable bundled Python file {rel_py}: syntax error ({exc.msg})"]
+
+    stdlib = set(sys.stdlib_module_names) | {"__future__"}
+    boundary = Path(bundle_root).resolve()
+    search_roots = [boundary]
+    if py_file.parent != boundary and py_file.parent.is_relative_to(boundary):
+        search_roots.append(py_file.parent)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] in stdlib:
+                    continue
+                if not any(_resolve_module_in_bundle(parts, sr, boundary) == "module" for sr in search_roots):
+                    errors.append(f"Unimportable bundled Python file {rel_py}: unresolved import '{alias.name}'")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base = py_file.parent
+                escaped = False
+                for _ in range(node.level - 1):
+                    if base == boundary or not base.is_relative_to(boundary):
+                        escaped = True
+                        break
+                    base = base.parent
+                    if not base.is_relative_to(boundary) or _is_reparse_or_symlink(base):
+                        escaped = True
+                        break
+                if escaped:
+                    errors.append(f"Unimportable bundled Python file {rel_py}: relative import escapes bundle root")
+                    continue
+                if base == boundary:
+                    root_init = boundary / "__init__.py"
+                    if _is_reparse_or_symlink(root_init) or not _is_regular_file(root_init):
+                        errors.append(
+                            f"Unimportable bundled Python file {rel_py}: relative import targets non-package bundle root"
+                        )
+                        continue
+                if node.module:
+                    parts = node.module.split(".")
+                    if not _check_from_import_target(parts, node.names, base, boundary):
+                        errors.append(
+                            f"Unimportable bundled Python file {rel_py}: unresolved relative import '{'.' * node.level}{node.module}'"
+                        )
+                else:
+                    base_init = base / "__init__.py"
+                    has_init = (
+                        not _is_reparse_or_symlink(base_init)
+                        and _is_regular_file(base_init)
+                        and base_init.resolve().is_relative_to(boundary)
+                    )
+                    if not has_init:
+                        if (
+                            not node.names
+                            or any(alias.name == "*" for alias in node.names)
+                            or not all(
+                                _resolve_module_in_bundle([alias.name], base, boundary) == "module"
+                                for alias in node.names
+                            )
+                        ):
+                            errors.append(
+                                f"Unimportable bundled Python file {rel_py}: unresolved relative import '{'.' * node.level}'"
+                            )
+            else:
+                if not node.module:
+                    continue
+                parts = node.module.split(".")
+                if parts[0] in stdlib:
+                    continue
+                if not any(_check_from_import_target(parts, node.names, sr, boundary) for sr in search_roots):
+                    errors.append(
+                        f"Unimportable bundled Python file {rel_py}: unresolved import 'from {node.module} import ...'"
+                    )
+    return errors
+
+
+def _check_bundled_markdown_tool_paths(md_file, text, bundle_root, root):
+    """Reject broken local Python tool paths in bundled Markdown code blocks, inline code, and paths."""
+    rel_md = md_file.relative_to(root).as_posix()
+    boundary = Path(bundle_root).resolve()
+    errors = []
+
+    for lineno, snippet, _kind in extract_markdown_code_snippets(text):
+        try:
+            commands = split_shell_commands(snippet)
+        except ValueError:
+            continue
+        for cmd in commands:
+            inv = parse_python_invocation(cmd)
+            if inv is None:
+                continue
+            mode, target_ref, _args = inv
+            if mode == "module":
+                if target_ref == "tools" or target_ref.startswith("tools."):
+                    parts = target_ref.split(".")
+                    if _resolve_module_in_bundle(parts, boundary, boundary) != "module":
+                        errors.append(f"Broken local tool path in {rel_md}:{lineno}: -m {target_ref}")
+                continue
+            norm = target_ref.replace("\\", "/")
+            if not norm.lower().endswith(".py"):
+                continue
+            if norm.lower().startswith("<kit>/"):
+                continue
+            if norm.lower() in {
+                ".agent-harness/verify.py",
+                "./.agent-harness/verify.py",
+                "<target>/.agent-harness/verify.py",
+            }:
+                continue
+            stripped = norm[2:] if norm.startswith("./") else norm
+            if stripped.startswith(f"{BUNDLE_DIR}/"):
+                rel_in_bundle = stripped[len(BUNDLE_DIR) + 1 :]
+                ok, resolved = _walk_link_components_symlink_free(boundary, rel_in_bundle, boundary)
+                if not (ok and _is_regular_file(resolved)):
+                    errors.append(f"Broken local tool path in {rel_md}:{lineno}: {target_ref}")
+            elif stripped.startswith(("tools/", "examples/", "templates/")):
+                ok, resolved = _walk_link_components_symlink_free(boundary, stripped, boundary)
+                if not (ok and _is_regular_file(resolved)):
+                    errors.append(f"Broken local tool path in {rel_md}:{lineno}: {target_ref}")
+            elif norm.startswith("../"):
+                ok, resolved = _walk_link_components_symlink_free(md_file.parent, norm, boundary)
+                if not (ok and _is_regular_file(resolved)):
+                    errors.append(f"Broken local tool path in {rel_md}:{lineno}: {target_ref}")
+
+    for match in _DIRECT_BUNDLE_PY_RE.findall(text):
+        stripped = match[2:] if match.startswith("./") else match
+        rel_in_bundle = stripped[len(BUNDLE_DIR) + 1 :]
+        ok, resolved = _walk_link_components_symlink_free(boundary, rel_in_bundle, boundary)
+        if not (ok and _is_regular_file(resolved)):
+            msg = f"Broken local tool path in {rel_md}: {match}"
+            if msg not in errors:
+                errors.append(msg)
+    return errors
 
 
 def inspect_skill_bundle(target_root, kit_root=None):
@@ -138,7 +514,7 @@ def inspect_skill_bundle(target_root, kit_root=None):
             "skills": [],
             "errors": [f"Invalid {BUNDLE_DIR}/manifest.json: expected JSON object"],
         }
-    if manifest.get("version") != 1:
+    if type(manifest.get("version")) is not int or manifest.get("version") != 1:
         errors.append(f"Unsupported {BUNDLE_DIR}/manifest.json version: {manifest.get('version')!r}")
 
     raw_skills = manifest.get("skills")
@@ -196,6 +572,7 @@ def inspect_skill_bundle(target_root, kit_root=None):
                     errors.append(f"Skill frontmatter mismatch: {skill_name}")
 
     md_files = []
+    py_files = []
     for cur_dir_str, dirnames, filenames in os.walk(bundle_root, followlinks=False):
         cur_dir = Path(cur_dir_str)
         kept_dirs = []
@@ -214,6 +591,11 @@ def inspect_skill_bundle(target_root, kit_root=None):
                 )
             elif fpath.suffix.lower() == ".md":
                 md_files.append(fpath)
+            elif fpath.suffix.lower() == ".py":
+                py_files.append(fpath)
+
+    for py_file in sorted(py_files, key=lambda p: p.relative_to(root).as_posix()):
+        errors.extend(_check_bundled_python_file(py_file, bundle_root, root))
 
     kit_str = str(effective_kit)
     kit_posix = effective_kit.as_posix()
@@ -235,6 +617,7 @@ def inspect_skill_bundle(target_root, kit_root=None):
             ok, _resolved = _walk_link_components_symlink_free(md_file.parent, link_path, bundle_root)
             if not ok:
                 errors.append(f"Broken bundle link in {rel_md}: {link}")
+        errors.extend(_check_bundled_markdown_tool_paths(md_file, text, bundle_root, root))
 
     valid = len(errors) == 0
     return {

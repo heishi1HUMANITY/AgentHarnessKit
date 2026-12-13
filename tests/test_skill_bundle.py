@@ -427,3 +427,121 @@ class SkillBundleTests(unittest.TestCase):
         tampered["plan_digest"] = _canonical_sha256(tampered)
         with self.assertRaisesRegex(ValueError, "Preserved paths differ"):
             verify_plan_and_render(p_drift.resolve(), tampered)
+
+    def test_self_contained_markdown_only_bundle_and_unimportable_py_and_tool_path_rejections(self):
+        # 1. Default bundle and all-11-skills bundle emit zero .py files, rewrite links/commands, and verify clean
+        p_def = self._make_python_project("bundle-default-clean-")
+        applied = json.loads(invoke_kit("bundle", p_def, "--apply").stdout)
+        self.assertEqual(applied["status"], "APPLIED")
+        bundle_root = p_def / ".agent-harness/kit"
+        self.assertEqual(list(bundle_root.rglob("*.py")), [])
+        index_text = (bundle_root / "INDEX.md").read_text(encoding="utf-8")
+        self.assertIn("<KIT>/tools/kit.py", index_text)
+        self.assertIn("Python-free", index_text)
+        boundary_text = (bundle_root / "examples/boundary.md").read_text(encoding="utf-8")
+        self.assertIn('python "<KIT>/examples/demo.py"', boundary_text)
+        audit_text = (bundle_root / "skills/harness-audit/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("`<KIT>/tools/maintenance.py`", audit_text)
+        self.assertNotIn("../../tools/maintenance.py", audit_text)
+        self.assertEqual(verify_distributed_bundle(p_def), {"valid": True, "errors": []})
+
+        p_all = self._make_python_project("bundle-all11-clean-")
+        all_skills = sorted(p.parent.name for p in (KIT / "skills").glob("*/SKILL.md"))
+        self.assertGreaterEqual(len(all_skills), 11)
+        skill_args = [arg for name in all_skills for arg in ("--skill", name)]
+        applied_all = json.loads(invoke_kit("bundle", p_all, *skill_args, "--apply").stdout)
+        self.assertEqual(applied_all["status"], "APPLIED")
+        self.assertEqual(list((p_all / ".agent-harness/kit").rglob("*.py")), [])
+        self.assertEqual(verify_distributed_bundle(p_all), {"valid": True, "errors": []})
+
+        def make_bundled(tag):
+            p = self._make_python_project(f"bundle-{tag}-")
+            invoke_kit("bundle", p, "--skill", "verification-gate", "--apply")
+            return p
+
+        def assert_rejected(p, expected_substr):
+            ver = verify_distributed_bundle(p)
+            self.assertFalse(ver["valid"], (expected_substr, ver))
+            self.assertTrue(any(expected_substr in err for err in ver["errors"]), (expected_substr, ver["errors"]))
+            self.assertFalse(inspect_harness_layout(p)["can_install_gate"])
+
+        # 2. Unimportable bundled .py files are rejected statically without executing them
+        unimportable_cases = [
+            ("half-copied", "tools/maintenance.py", "from tools.installer import BUNDLE_DIR\n", "unresolved import"),
+            ("dotted-missing", "tools/use_missing.py", "import tools.missing_mod\n", "unresolved import"),
+            ("ns-star", "tools/star.py", "from tools import *\n", "unresolved import"),
+            ("rel-stdlib-shadow", "tools/rel_os.py", "from .os import path\n", "unresolved relative import"),
+            ("rel-escape", "tools/rel_esc.py", "from ... import outside\n", "escapes bundle root"),
+            ("rel-root-nopkg", "tools/rel_root.py", "from .. import helper\n", "non-package bundle root"),
+            ("syntax-err", "tools/broken.py", "def broken(:\n    pass\n", "syntax error"),
+        ]
+        for tag, rel_py, source, substr in unimportable_cases:
+            p = make_bundled(tag)
+            target_py = p / ".agent-harness/kit" / rel_py
+            target_py.parent.mkdir(parents=True, exist_ok=True)
+            target_py.write_text(source, encoding="utf-8")
+            assert_rejected(p, substr)
+
+        # 3. Positive controls: self-contained stdlib-only .py and valid relative symbol import both pass
+        p_stdlib = make_bundled("ctrl-stdlib")
+        (p_stdlib / ".agent-harness/kit/tools").mkdir(parents=True, exist_ok=True)
+        (p_stdlib / ".agent-harness/kit/tools/self_contained.py").write_text(
+            "import json\nfrom pathlib import Path\n\ndef ok():\n    return json.dumps({'ok': True})\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(verify_distributed_bundle(p_stdlib), {"valid": True, "errors": []})
+
+        p_rel_ok = make_bundled("ctrl-rel-ok")
+        pkg_dir = p_rel_ok / ".agent-harness/kit/tools"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "helper.py").write_text("def func():\n    return 1\n", encoding="utf-8")
+        (pkg_dir / "caller.py").write_text(
+            "from .helper import func\nfrom . import helper\nimport tools.helper\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(verify_distributed_bundle(p_rel_ok), {"valid": True, "errors": []})
+
+        # 4. Broken local tool paths in bundled Markdown are rejected; external <KIT> and target verify.py pass
+        broken_tool_snippets = [
+            ("local-tools", '\nRun `python tools/kit.py diagnose "<TARGET>"`.\n'),
+            ("local-examples", "\nRun `python examples/demo.py`.\n"),
+            ("local-bundle-py", '\nRun `python .agent-harness/kit/tools/kit.py assess "<TARGET>"`.\n'),
+            ("direct-bundle-py", "\nInspect `.agent-harness/kit/tools/maintenance.py`.\n"),
+            ("module-tools", '\nRun `python -m tools.kit assess "<TARGET>"`.\n'),
+            ("dangling-py-link", "\nSee [maintenance.py](../../tools/maintenance.py).\n"),
+        ]
+        for tag, snippet in broken_tool_snippets:
+            p = make_bundled(tag)
+            idx = p / ".agent-harness/kit/INDEX.md"
+            idx.write_text(idx.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+            ver = verify_distributed_bundle(p)
+            self.assertFalse(ver["valid"], (tag, ver))
+            self.assertFalse(inspect_harness_layout(p)["can_install_gate"])
+
+        p_ok_md = make_bundled("ctrl-md-ok")
+        idx_ok = p_ok_md / ".agent-harness/kit/INDEX.md"
+        idx_ok.write_text(
+            idx_ok.read_text(encoding="utf-8")
+            + '\nRun `python "<KIT>/tools/kit.py" assess "<TARGET>"` and `python .agent-harness/verify.py`.\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(verify_distributed_bundle(p_ok_md), {"valid": True, "errors": []})
+
+        # 5. JSON boolean version: true and transient '..' boundary escapes rejected
+        p_bool_ver = make_bundled("bool-ver")
+        m_path = p_bool_ver / ".agent-harness/kit/manifest.json"
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        m["version"] = True
+        m_path.write_text(json.dumps(m), encoding="utf-8")
+        assert_rejected(p_bool_ver, "version")
+
+        p_hop1 = make_bundled("hop-index")
+        idx_h1 = p_hop1 / ".agent-harness/kit/INDEX.md"
+        idx_h1.write_text(idx_h1.read_text(encoding="utf-8") + "\n[hop](../kit/INDEX.md)\n", encoding="utf-8")
+        assert_rejected(p_hop1, "Broken bundle link")
+
+        p_hop2 = make_bundled("hop-skill")
+        sk_h2 = p_hop2 / ".agent-harness/kit/skills/verification-gate/SKILL.md"
+        sk_h2.write_text(sk_h2.read_text(encoding="utf-8") + "\n[hop](../../../kit/INDEX.md)\n", encoding="utf-8")
+        assert_rejected(p_hop2, "Broken bundle link")

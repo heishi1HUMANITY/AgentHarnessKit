@@ -1,7 +1,9 @@
 """Inspect a root, preview an exact reviewed plan, apply it, or derive status."""
 import argparse
+import contextlib
 import difflib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -298,7 +300,37 @@ def verify_plan_and_render(root, plan_data, policy_digest=None):
     return files
 
 
-def main():
+ACTION_ALLOWED_OPTIONS = {
+    "assess": frozenset(),
+    "plan": frozenset({"check", "scaffold_only", "plan_out", "policy"}),
+    "apply": frozenset({"plan", "policy"}),
+    "status": frozenset({"plan", "receipt", "approval", "require_approval", "mandatory_check"}),
+    "recover": frozenset({"plan", "apply"}),
+    "bundle": frozenset({"skill", "apply"}),
+    "diagnose": frozenset({"policy"}),
+    "upgrade-plan": frozenset({"policy", "plan_out"}),
+    "upgrade": frozenset({"policy", "plan", "apply"}),
+    "ci-propose": frozenset({"policy"}),
+    "ci-verify": frozenset({"policy", "baseline", "candidate", "receipt", "approval"}),
+}
+_OPTION_FLAGS = (
+    ("check", "--check"),
+    ("skill", "--skill"),
+    ("scaffold_only", "--scaffold-only"),
+    ("plan_out", "--plan-out"),
+    ("plan", "--plan"),
+    ("policy", "--policy"),
+    ("apply", "--apply"),
+    ("receipt", "--receipt"),
+    ("approval", "--approval"),
+    ("require_approval", "--require-approval"),
+    ("mandatory_check", "--mandatory-check"),
+    ("baseline", "--baseline"),
+    ("candidate", "--candidate"),
+)
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("assess", "plan", "apply", "status", "recover", "bundle", "diagnose", "upgrade-plan", "upgrade", "ci-propose", "ci-verify"))
     parser.add_argument("target", type=Path, help="explicit local project directory")
@@ -315,15 +347,49 @@ def main():
     parser.add_argument("--mandatory-check", action="append", default=[], help="mandatory check ID for status")
     parser.add_argument("--baseline", type=Path, help="baseline manifest JSON path for ci-verify")
     parser.add_argument("--candidate", type=Path, help="candidate manifest JSON path for ci-verify")
-    args = parser.parse_args()
-    if args.action in ("assess", "status", "recover", "diagnose", "upgrade-plan", "upgrade", "ci-propose", "ci-verify") and (args.check or args.scaffold_only or args.skill):
-        parser.error("--check, --scaffold-only, and --skill do not apply here")
-    if args.action in ("assess", "status", "recover", "diagnose", "upgrade", "ci-propose", "ci-verify") and args.plan_out:
-        parser.error("--plan-out applies only to plan or upgrade-plan")
-    if args.action == "bundle" and (args.check or args.scaffold_only or args.plan_out or args.plan or args.policy):
-        parser.error("bundle accepts --skill and --apply only")
-    if args.action == "apply" and (args.check or args.scaffold_only or args.plan_out or args.apply or args.skill):
-        parser.error("apply accepts --plan only; preview changes with plan first")
+    return parser
+
+
+def _validate_parsed_args(parser, args):
+    allowed = ACTION_ALLOWED_OPTIONS[args.action]
+    disallowed = [flag for dest, flag in _OPTION_FLAGS if getattr(args, dest, None) and dest not in allowed]
+    if disallowed:
+        parser.error(f"{args.action} does not accept {', '.join(disallowed)}")
+
+
+def validate_cli_invocation(argv):
+    """Pure static validation of a kit.py CLI invocation against the real argparse parser."""
+    parser = build_parser()
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            args = parser.parse_args(list(argv))
+            _validate_parsed_args(parser, args)
+    except SystemExit as exc:
+        if exc.code == 0:
+            return {"valid": True, "errors": []}
+        lines = [line.strip() for line in buf.getvalue().splitlines() if line.strip()]
+        return {"valid": False, "errors": [lines[-1] if lines else f"argparse exited with code {exc.code}"]}
+
+    errors = []
+    if args.action == "plan":
+        if args.scaffold_only and args.check:
+            errors.append("--scaffold-only cannot be combined with --check.")
+        elif not args.scaffold_only and not args.check:
+            errors.append("Select at least one --check or pass --scaffold-only.")
+    elif args.action == "apply" and not args.plan:
+        errors.append("apply requires --plan PATH from a reviewed plan invocation.")
+    elif args.action == "upgrade" and not args.plan:
+        errors.append("upgrade requires --plan PATH from upgrade-plan.")
+    elif args.action == "ci-verify" and (not args.baseline or not args.candidate or not args.receipt):
+        errors.append("ci-verify requires --baseline, --candidate, and --receipt.")
+    return {"valid": not errors, "errors": errors}
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _validate_parsed_args(parser, args)
     root = args.target.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Expected a project directory")
