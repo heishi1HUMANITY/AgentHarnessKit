@@ -29,6 +29,22 @@ EXPECTED_ARCHIVE_FILES = (
     "tools/verify_kit.py",
     "templates/verify.py",
 )
+FULL_CHECKS = (
+    "unit-tests",
+    "skills-and-links",
+    "cli-examples",
+    "schemas",
+    "stdlib-only",
+    "demo",
+    "clean-archive",
+)
+FAST_CHECKS = (
+    "unit-tests",
+    "skills-and-links",
+    "cli-examples",
+    "schemas",
+    "stdlib-only",
+)
 EXCLUDED_ARCHIVE_PARTS = frozenset({".git", "__pycache__", ".venv", "dist", ".pytest_cache"})
 
 
@@ -92,6 +108,8 @@ def _run_unit_tests(root, modules=None):
         "id": "unit-tests",
         "status": "PASS" if not reasons else "FAIL",
         "command": cmd,
+        "discovery_mode": "filtered" if modules else "full",
+        "modules": list(modules) if modules else [],
         "tests_run": tests_run,
         "tests_failed": tests_failed,
         "tests_skipped": tests_skipped,
@@ -299,23 +317,67 @@ def _check_clean_archive(root):
     return {"id": "clean-archive", "status": "PASS" if not errors else "FAIL", "errors": errors}
 
 
+def _normalize_modules(modules):
+    if modules is None:
+        return []
+    if isinstance(modules, (bytes, bytearray)):
+        raise ValueError("modules must be an iterable of non-empty module name strings")
+    if isinstance(modules, str):
+        raw = [modules]
+    else:
+        try:
+            raw = list(modules)
+        except TypeError as exc:
+            raise ValueError("modules must be an iterable of non-empty module name strings") from exc
+    normalized = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("modules entries must be non-empty module name strings")
+        normalized.append(item.strip())
+    return normalized
+
+
+def _normalize_required_checks(required_checks):
+    if isinstance(required_checks, (str, bytes, bytearray)):
+        raise ValueError("required_checks must be an iterable of non-empty check ID strings")
+    try:
+        raw = list(required_checks)
+    except TypeError as exc:
+        raise ValueError("required_checks must be an iterable of non-empty check ID strings") from exc
+    normalized = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("required_checks entries must be non-empty check ID strings")
+        normalized.append(item.strip())
+    return list(dict.fromkeys(normalized))
+
+
 def verify_kit(repo_root=None, mode="full", modules=None, required_checks=None):
     """Run kit verification checks and return a structured PASS/FAIL/PARTIAL receipt."""
     root = Path(repo_root or KIT).resolve(strict=True)
     if mode not in ("full", "fast"):
         raise ValueError(f"Unsupported mode: {mode}")
 
-    expected = (
-        ["unit-tests", "skills-and-links", "cli-examples", "schemas", "stdlib-only", "demo", "clean-archive"]
-        if mode == "full"
-        else ["unit-tests", "skills-and-links", "cli-examples", "schemas", "stdlib-only"]
-    )
-    if required_checks:
-        expected = list(required_checks)
+    normalized_modules = _normalize_modules(modules)
+    if mode == "full" and normalized_modules:
+        raise ValueError("modules filter cannot be used with mode='full'; use mode='fast' for focused runs")
+
+    if required_checks is not None:
+        expected = _normalize_required_checks(required_checks)
+    else:
+        expected = list(FULL_CHECKS if mode == "full" else FAST_CHECKS)
+
+    missing_evidence = []
+    if mode == "full":
+        for cid in FULL_CHECKS:
+            if cid not in expected:
+                missing_evidence.append(f"omitted_full_check:{cid}")
+    elif not expected:
+        missing_evidence.append("no_checks_requested")
 
     results = []
     runners = {
-        "unit-tests": lambda: _run_unit_tests(root, modules=modules),
+        "unit-tests": lambda: _run_unit_tests(root, modules=normalized_modules or None),
         "skills-and-links": lambda: _check_skills_and_links(root),
         "cli-examples": lambda: _check_cli_examples(root),
         "schemas": lambda: _check_schemas(root),
@@ -327,7 +389,6 @@ def verify_kit(repo_root=None, mode="full", modules=None, required_checks=None):
     tests_run = 0
     tests_failed = 0
     tests_skipped = 0
-    missing_evidence = []
 
     for check_id in expected:
         if check_id not in runners:
@@ -344,6 +405,15 @@ def verify_kit(repo_root=None, mode="full", modules=None, required_checks=None):
             if tests_run == 0:
                 missing_evidence.append("empty_test_discovery")
 
+    if mode == "full":
+        by_id = {r["id"]: r for r in results}
+        unit_res = by_id.get("unit-tests")
+        if unit_res is not None and unit_res.get("discovery_mode") != "full":
+            missing_evidence.append("filtered_unit_tests_in_full_mode")
+        for cid in FULL_CHECKS:
+            if cid not in by_id and f"omitted_full_check:{cid}" not in missing_evidence:
+                missing_evidence.append(f"omitted_full_check:{cid}")
+
     statuses = {r["status"] for r in results}
     if "FAIL" in statuses:
         overall = "FAIL"
@@ -355,6 +425,7 @@ def verify_kit(repo_root=None, mode="full", modules=None, required_checks=None):
     return {
         "version": 1,
         "mode": mode,
+        "discovery_mode": "filtered" if normalized_modules else "full",
         "revision": _git_revision(root),
         "status": overall,
         "tests_run": tests_run,
@@ -365,13 +436,22 @@ def verify_kit(repo_root=None, mode="full", modules=None, required_checks=None):
     }
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("full", "fast"), default="full")
     parser.add_argument("--module", action="append", default=[], help="Focused unittest module(s) for fast mode")
     parser.add_argument("--repo-root", type=Path, default=KIT)
     parser.add_argument("--out", type=Path)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
+    if any(not isinstance(m, str) or not m.strip() for m in args.module):
+        parser.error("--module must be a non-empty module name")
+    if args.mode == "full" and args.module:
+        parser.error("--module is only supported with --mode fast; --mode full requires full test discovery")
 
     receipt = verify_kit(
         repo_root=args.repo_root,
