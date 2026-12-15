@@ -619,7 +619,12 @@ def derive_adoption_state(
                     if "require_executed_tests" in item and type(item["require_executed_tests"]) is not bool:
                         raise ValueError("invalid require_executed_tests in checks.json")
                     seen_live_ids.add(item["id"])
-                    live_check_defs.append({"id": item["id"], "argv": item["argv"]})
+                    canon_item = {"id": item["id"], "argv": item["argv"]}
+                    if cfg_version == 2:
+                        for v2_key in ("kind", "report_path", "skip_policy", "require_executed_tests"):
+                            if v2_key in item:
+                                canon_item[v2_key] = item[v2_key]
+                    live_check_defs.append(canon_item)
                 parsed_checks = parsed["checks"]
                 live_check_ids = [c["id"] for c in live_check_defs]
                 if len(live_check_ids) == 0:

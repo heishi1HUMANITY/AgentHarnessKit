@@ -92,7 +92,7 @@ class InstallerConfinementTests(unittest.TestCase):
         plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
 
         files = {
-            ".agent-harness/checks.json": json.dumps({"version": 1, "checks": plan_data["checks"]}, indent=2) + "\n",
+            ".agent-harness/checks.json": json.dumps({"version": 2, "checks": plan_data["checks"]}, indent=2) + "\n",
             ".agent-harness/verify.py": (KIT / "templates/verify.py").read_text(encoding="utf-8"),
             "AGENTS.md": (KIT / "templates/AGENTS.md").read_text(encoding="utf-8"),
         }
@@ -148,7 +148,7 @@ class InstallerConfinementTests(unittest.TestCase):
         self.assertEqual(plan_data["preserved_paths"], [".agent-harness/kit", "AGENTS.md"])
 
         files = {
-            ".agent-harness/checks.json": json.dumps({"version": 1, "checks": plan_data["checks"]}, indent=2) + "\n",
+            ".agent-harness/checks.json": json.dumps({"version": 2, "checks": plan_data["checks"]}, indent=2) + "\n",
             ".agent-harness/verify.py": (KIT / "templates/verify.py").read_text(encoding="utf-8"),
         }
 

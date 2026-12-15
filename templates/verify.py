@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -721,17 +722,42 @@ def _resolve_argv(raw_argv):
     argv = raw_argv.copy()
     if argv[0] == "{python}":
         argv[0] = sys.executable
-    if os.name == "nt":
-        if argv[0] in ("npm", "pnpm", "yarn", "mvnw", "gradlew", "composer"):
-            argv[0] += ".cmd" if argv[0] not in ("gradlew", "composer") else ".bat"
-        if argv[0].replace("\\", "/").startswith("vendor/bin/"):
-            bat_candidate = ROOT / (argv[0] + ".bat")
-            argv[0] = str(bat_candidate if bat_candidate.is_file() else (ROOT / argv[0]))
-    else:
-        if argv[0].replace("\\", "/").startswith("vendor/bin/"):
-            argv[0] = str(ROOT / argv[0])
+        return argv
+    norm0 = argv[0].replace("\\", "/")
+    if norm0.startswith("vendor/bin/"):
+        if os.name == "nt":
+            bat_candidate = ROOT / (norm0 + ".bat")
+            argv[0] = str(bat_candidate if bat_candidate.is_file() else (ROOT / norm0))
+        else:
+            argv[0] = str(ROOT / norm0)
+        return argv
     if argv[0] in ("gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"):
-        argv[0] = str(ROOT / argv[0])
+        if os.name == "nt":
+            if argv[0] == "gradlew":
+                bat_candidate = ROOT / "gradlew.bat"
+                argv[0] = str(bat_candidate if bat_candidate.is_file() else (ROOT / "gradlew"))
+            elif argv[0] == "mvnw":
+                cmd_candidate = ROOT / "mvnw.cmd"
+                argv[0] = str(cmd_candidate if cmd_candidate.is_file() else (ROOT / "mvnw"))
+            else:
+                argv[0] = str(ROOT / argv[0])
+        else:
+            argv[0] = str(ROOT / argv[0])
+        return argv
+    if os.name == "nt" and "/" not in argv[0] and "\\" not in argv[0]:
+        if argv[0] in ("npm", "pnpm", "yarn", "npx"):
+            argv[0] += ".cmd"
+        elif argv[0] == "composer":
+            argv[0] += ".bat"
+        else:
+            resolved = shutil.which(argv[0])
+            if not resolved:
+                for ext in (".cmd", ".bat", ".exe"):
+                    resolved = shutil.which(argv[0] + ext)
+                    if resolved:
+                        break
+            if resolved:
+                argv[0] = resolved
     return argv
 
 

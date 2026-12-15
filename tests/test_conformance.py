@@ -54,7 +54,12 @@ class ConformanceTests(unittest.TestCase):
             "import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
             encoding="utf-8",
         )
-        (proj / "pytest.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        (proj / "pytest.py").write_text(
+            "import sys, unittest\n"
+            "res = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.discover('tests'))\n"
+            "sys.exit(0 if res.wasSuccessful() else 1)\n",
+            encoding="utf-8",
+        )
         return proj
 
     def test_bidirectional_model_trace_and_cli_conformance(self):
@@ -273,6 +278,13 @@ class ConformanceTests(unittest.TestCase):
         _run_py(kit_py, "apply", laravel, "--plan", lplan)
         bundle = json.loads(_run_py(kit_py, "bundle", laravel, "--skill", "verification-gate", "--apply").stdout)
         self.assertEqual(bundle["status"], "APPLIED")
+        self.assertEqual(json.loads(_run_py(kit_py, "diagnose", laravel).stdout)["status"], "CURRENT")
+        self.assertEqual(json.loads(_run_py(kit_py, "upgrade-plan", laravel).stdout)["status"], "ALREADY_CURRENT")
+        # Seed legacy v1 checks.json to exercise v1 -> v2 upgrade and recover preservation
+        (laravel / ".agent-harness/checks.json").write_text(
+            json.dumps({"version": 1, "checks": [{"id": first_check, "argv": inv["candidates"][first_check]}]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
         self.assertEqual(json.loads(_run_py(kit_py, "diagnose", laravel).stdout)["status"], "OUTDATED")
         uplan = out_dir / "luplan.json"
         _run_py(kit_py, "upgrade-plan", laravel, "--plan-out", uplan)

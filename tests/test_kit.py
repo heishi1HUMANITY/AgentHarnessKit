@@ -7,7 +7,12 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from examples.check_boundary import forbidden_path
-from tools.kit import inspect_root
+from tools.kit import (
+    _classify_node_test_script,
+    _resolve_planned_checks,
+    compute_plan_digest,
+    inspect_root,
+)
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -182,6 +187,150 @@ class Project(unittest.TestCase):
         self.assertEqual(self.receipt(2)["status"], "NOT_RUN")
         self.config.unlink()
         self.assertEqual(self.receipt(2)["status"], "NOT_RUN")
+
+    def test_evidence_aware_plan_setup_reporting_zero_leak_v1_safety_and_tamper_rejection(self):
+        # 1. _classify_node_test_script handles env vars, space-separated flags, and standard runners without leaking
+        self.assertEqual(_classify_node_test_script("NODE_ENV=test node --test --test-reporter=spec")["reporter"], "node_spec")
+        self.assertEqual(_classify_node_test_script("cross-env CI=1 node --test --test-reporter tap")["reporter"], "node_tap")
+        self.assertEqual(_classify_node_test_script("node --test")["reporter"], "node_test_default")
+        self.assertEqual(_classify_node_test_script("node --test --test-reporter=dot")["reporter"], "node_unsupported_reporter")
+        self.assertEqual(_classify_node_test_script("node --test --test-reporter=junit")["reporter"], "node_junit")
+        self.assertEqual(_classify_node_test_script("jest --ci")["reporter"], "jest_vitest")
+        self.assertEqual(_classify_node_test_script("vitest run")["reporter"], "jest_vitest")
+        self.assertEqual(_classify_node_test_script("mocha tests/")["reporter"], "mocha")
+        self.assertEqual(_classify_node_test_script("echo SECRET_TOKEN_123")["reporter"], "unrecognized")
+
+        # 2. Missing runner setup reported explicitly for unrecognized Node & PHP scripts with zero secret leakage
+        self.fixture(
+            "package.json",
+            json.dumps({"scripts": {"test": "echo SECRET_NODE_TOKEN", "build": "echo ok"}}),
+        )
+        self.fixture("package-lock.json", "{}")
+        self.fixture(
+            "composer.json",
+            json.dumps({
+                "require": {"laravel/framework": "^11.0"},
+                "scripts": {"test": "echo SECRET_PHP_TOKEN"},
+            }),
+        )
+        self.fixture("artisan", "#!/usr/bin/env php\n")
+        self.fixture("bootstrap/app.php", "<?php\n")
+
+        assess_out = self.cli("assess").stdout
+        self.assertNotIn("SECRET_NODE_TOKEN", assess_out)
+        self.assertNotIn("SECRET_PHP_TOKEN", assess_out)
+
+        plan_dir = TemporaryDirectory(prefix="kit-ev-plan-")
+        self.addCleanup(plan_dir.cleanup)
+        plan_path = Path(plan_dir.name) / "plan.json"
+        plan_out = self.cli(
+            "plan", "--check", "node-test", "--check", "node-build", "--check", "composer-test",
+            "--plan-out", plan_path,
+        ).stdout
+        plan_raw = plan_path.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_NODE_TOKEN", plan_out)
+        self.assertNotIn("SECRET_PHP_TOKEN", plan_out)
+        self.assertNotIn("SECRET_NODE_TOKEN", plan_raw)
+        self.assertNotIn("SECRET_PHP_TOKEN", plan_raw)
+        self.assertIn("Planned checks (3):", plan_out)
+        self.assertIn("require_executed_tests=true", plan_out)
+        self.assertIn("require_executed_tests=false", plan_out)
+        self.assertIn("build/junit-composer-test.xml", plan_out)
+        self.assertIn("Setup requirements (", plan_out)
+
+        plan_obj = json.loads(plan_raw)
+        by_id = {c["id"]: c for c in plan_obj["checks"]}
+        self.assertEqual(by_id["node-test"]["kind"], "command")
+        self.assertIs(by_id["node-test"]["require_executed_tests"], True)
+        self.assertEqual(by_id["node-test"]["skip_policy"], "forbid")
+        self.assertEqual(by_id["node-build"]["kind"], "command")
+        self.assertIs(by_id["node-build"]["require_executed_tests"], False)
+        self.assertEqual(by_id["composer-test"]["kind"], "junit")
+        self.assertEqual(by_id["composer-test"]["report_path"], "build/junit-composer-test.xml")
+        self.assertNotIn("require_executed_tests", by_id["composer-test"])
+        self.assertEqual(plan_obj["runner_settings"]["node-test"]["expected_evidence"], "executed_tests_stdout")
+        self.assertEqual(plan_obj["runner_settings"]["node-build"]["expected_evidence"], "exit_code_only")
+        self.assertEqual(plan_obj["runner_settings"]["composer-test"]["expected_evidence"], "fresh_junit_xml")
+        reqs_joined = "\n".join(plan_obj["setup_requirements"])
+        self.assertIn("node-test:", reqs_joined)
+        self.assertIn("composer-test: PHP vendor/ directory is missing", reqs_joined)
+        self.assertIn("build/junit-composer-test.xml", reqs_joined)
+
+        # 3. _resolve_planned_checks does not mutate inventory['candidates'] in place
+        lar_dir = TemporaryDirectory(prefix="kit-immut-")
+        self.addCleanup(lar_dir.cleanup)
+        lar = Path(lar_dir.name)
+        (lar / "composer.json").write_text(json.dumps({"require": {"laravel/framework": "^11.0"}}), encoding="utf-8")
+        (lar / "artisan").write_text("#!/usr/bin/env php\n", encoding="utf-8")
+        (lar / "bootstrap").mkdir()
+        (lar / "bootstrap/app.php").write_text("<?php\n", encoding="utf-8")
+        inv = inspect_root(lar)
+        orig_argv = list(inv["candidates"]["laravel-test"])
+        c1, _, _, _ = _resolve_planned_checks(inv, ["laravel-test"])
+        c2, _, _, _ = _resolve_planned_checks(inv, ["laravel-test"])
+        self.assertEqual(inv["candidates"]["laravel-test"], orig_argv)
+        self.assertEqual(c1[0]["argv"], ["php", "artisan", "test", "--log-junit", "build/junit-laravel-test.xml"])
+        self.assertEqual(c1, c2)
+
+        # 4. Negative plan validation: invalid v2 check shapes & tampered runner_settings/setup_requirements rejected
+        bad_mutations = [
+            {"checks": [dict(by_id["composer-test"], require_executed_tests=True)]},
+            {"checks": [{k: v for k, v in by_id["composer-test"].items() if k != "report_path"}]},
+            {"checks": [dict(by_id["node-test"], report_path="build/x.xml")]},
+            {"checks": [dict(by_id["node-test"], require_executed_tests=1)]},
+            {"checks": [dict(by_id["node-test"], extra_field="bad")]},
+            {"unknown_top_key": True},
+            {"runner_settings": {"node-test": {"expected_evidence": "exit_code_only"}}},
+            {"setup_requirements": []},
+        ]
+        for idx, mut in enumerate(bad_mutations):
+            bad_plan = dict(plan_obj, **mut)
+            bad_plan["plan_digest"] = compute_plan_digest(bad_plan)
+            bp = Path(plan_dir.name) / f"bad-{idx}.json"
+            bp.write_text(json.dumps(bad_plan, indent=2), encoding="utf-8")
+            self.cli("apply", "--plan", bp, code=1)
+
+        # 5. Apply valid plan, then verify tampering require_executed_tests in installed checks.json is caught by status
+        self.cli("apply", "--plan", plan_path)
+        installed_cfg = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(installed_cfg["version"], 2)
+        tampered = json.loads(json.dumps(installed_cfg))
+        tampered["checks"][0]["require_executed_tests"] = False
+        self.config.write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+        st_tampered = json.loads(self.cli("status", "--plan", plan_path).stdout)
+        self.assertEqual(st_tampered["state"], "PLANNED")
+        self.assertIn("applied_checks_differ_from_plan", st_tampered["invalidation_reasons"])
+        self.assertIn("applied_outputs_differ_from_plan", st_tampered["invalidation_reasons"])
+
+        # 6. Safe handling of existing v1 installations: runs verify.py, reaches READY, diagnoses OUTDATED, upgrades cleanly
+        v1_dir = TemporaryDirectory(prefix="kit-v1-safe-")
+        self.addCleanup(v1_dir.cleanup)
+        v1_root = Path(v1_dir.name)
+        v1_gate = v1_root / ".agent-harness"
+        v1_gate.mkdir()
+        (v1_root / "AGENTS.md").write_text("# Team\nRun .agent-harness/verify.py\n", encoding="utf-8")
+        (v1_gate / "verify.py").write_bytes((KIT / "templates/verify.py").read_bytes())
+        (v1_gate / "checks.json").write_text(
+            json.dumps({"version": 1, "checks": [{"id": "custom-v1", "argv": ["{python}", "-c", "print('ok')"]}]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        v1_rec = invoke(v1_gate / "verify.py", code=0).stdout
+        self.assertEqual(json.loads(v1_rec)["status"], "PASS")
+        rec_file = Path(plan_dir.name) / "v1-rec.json"
+        rec_file.write_text(v1_rec, encoding="utf-8")
+        v1_st = json.loads(invoke(KIT / "tools/kit.py", "status", v1_root, "--receipt", rec_file).stdout)
+        self.assertEqual(v1_st["state"], "READY")
+        v1_diag = json.loads(invoke(KIT / "tools/kit.py", "diagnose", v1_root).stdout)
+        self.assertEqual(v1_diag["status"], "OUTDATED")
+        self.assertEqual(v1_diag["config_version"], 1)
+        uplan_file = Path(plan_dir.name) / "v1-uplan.json"
+        invoke(KIT / "tools/kit.py", "upgrade-plan", v1_root, "--plan-out", uplan_file)
+        up = json.loads(invoke(KIT / "tools/kit.py", "upgrade", v1_root, "--plan", uplan_file, "--apply").stdout)
+        self.assertEqual(up["status"], "UPGRADED")
+        self.assertEqual(up["retained_checks"], ["custom-v1"])
+        upgraded_cfg = json.loads((v1_gate / "checks.json").read_text(encoding="utf-8"))
+        self.assertEqual(upgraded_cfg["version"], 2)
+        self.assertEqual(upgraded_cfg["checks"][0]["argv"], ["{python}", "-c", "print('ok')"])
 
 
 class Distribution(unittest.TestCase):
