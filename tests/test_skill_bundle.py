@@ -87,7 +87,12 @@ class SkillBundleTests(unittest.TestCase):
             "import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
             encoding="utf-8",
         )
-        (proj / "pytest.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        (proj / "pytest.py").write_text(
+            "import sys, unittest\n"
+            "res = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.discover('tests'))\n"
+            "sys.exit(0 if res.wasSuccessful() else 1)\n",
+            encoding="utf-8",
+        )
         return proj
 
     def test_partial_adoption_ordering_bundle_then_gate_and_verify(self):
@@ -193,6 +198,19 @@ class SkillBundleTests(unittest.TestCase):
         self.assertEqual(bundled["status"], "APPLIED")
         self.assertTrue(verify_distributed_bundle(proj)["valid"])
 
+        # Fresh v2 install alongside bundle starts CURRENT
+        diag_fresh = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(diag_fresh["status"], "CURRENT")
+        self.assertEqual(diag_fresh["config_version"], 2)
+        self.assertEqual(diag_fresh["adoption_mode"], "gate_and_bundle")
+        self.assertEqual(diag_fresh["bundle_status"], "valid")
+        self.assertEqual(json.loads(invoke_kit("upgrade-plan", proj).stdout)["status"], "ALREADY_CURRENT")
+
+        # Existing legacy v1 checks.json alongside bundle diagnoses OUTDATED and upgrades cleanly to v2
+        (proj / ".agent-harness/checks.json").write_text(
+            json.dumps({"version": 1, "checks": [{"id": "pytest", "argv": ["{python}", "-m", "pytest"]}]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
         diag1 = json.loads(invoke_kit("diagnose", proj).stdout)
         self.assertEqual(diag1["status"], "OUTDATED")
         self.assertEqual(diag1["adoption_mode"], "gate_and_bundle")

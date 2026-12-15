@@ -41,7 +41,11 @@
             "type": "array",
             "minItems": 1,
             "items": {"type": "string", "minLength": 1}
-          }
+          },
+          "kind": {"type": "string", "enum": ["command", "junit"]},
+          "report_path": {"type": "string", "minLength": 1},
+          "skip_policy": {"type": "string", "enum": ["forbid", "allow_partial"]},
+          "require_executed_tests": {"type": "boolean"}
         }
       }
     },
@@ -54,7 +58,21 @@
       "type": "array",
       "items": {"type": "string"}
     },
+    "scope": {"type": ["string", "null"]},
     "policy_digest": {"type": ["string", "null"]},
+    "runner_settings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": ["string", "integer", "boolean", "null"]
+        }
+      }
+    },
+    "setup_requirements": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
     "plan_digest": {"type": "string", "minLength": 64, "maxLength": 64}
   }
 }

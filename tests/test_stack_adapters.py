@@ -537,3 +537,191 @@ class StackAdapterTests(unittest.TestCase):
         }
         for field in contract["required_fields"]:
             self.assertIn(field, native_receipt)
+
+    def _make_npm_fallback_shim(self):
+        shim_dir = self._make_dir("st-npm-shim-")
+        helper = shim_dir / "fake_npm.py"
+        helper.write_text(
+            "import json\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "script_name = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "pkg = json.loads(Path('package.json').read_text(encoding='utf-8'))\n"
+            "cmd = pkg.get('scripts', {}).get(script_name, '')\n"
+            "if script_name == 'build':\n"
+            "    print('built ok')\n"
+            "    raise SystemExit(0)\n"
+            "if 'node --test' in cmd:\n"
+            "    has_test = any(Path('.').glob('*.test.mjs'))\n"
+            "    if '--test-reporter tap' in cmd or '--test-reporter=tap' in cmd:\n"
+            "        if has_test:\n"
+            "            print('TAP version 13\\nok 1 - passes\\n1..1\\n# tests 1\\n# pass 1\\n# fail 0\\n# skipped 0\\n# cancelled 0\\n# todo 0')\n"
+            "        else:\n"
+            "            print('TAP version 13\\n# tests 0\\n# pass 0\\n# fail 0\\n# skipped 0\\n# cancelled 0\\n# todo 0')\n"
+            "        raise SystemExit(0)\n"
+            "    if has_test:\n"
+            "        sys.stdout.buffer.write('\\u2139 tests 1\\n\\u2139 pass 1\\n\\u2139 fail 0\\n\\u2139 skipped 0\\n\\u2139 cancelled 0\\n\\u2139 todo 0\\n'.encode('utf-8'))\n"
+            "    else:\n"
+            "        sys.stdout.buffer.write('\\u2139 tests 0\\n\\u2139 pass 0\\n\\u2139 fail 0\\n\\u2139 skipped 0\\n\\u2139 cancelled 0\\n\\u2139 todo 0\\n'.encode('utf-8'))\n"
+            "    raise SystemExit(0)\n"
+            "print('custom ok')\n"
+            "raise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            (shim_dir / "npm.cmd").write_text(
+                f'@echo off\r\n"{sys.executable}" "{helper}" %*\r\n',
+                encoding="utf-8",
+            )
+        else:
+            p = shim_dir / "npm"
+            p.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" "$@"\n', encoding="utf-8")
+            p.chmod(0o755)
+        return shim_dir
+
+    def test_standard_installer_unchanged_node_empty_passing_reporters_build_only_and_unrecognized(self):
+        node_bin, node_ver, node_major = _detect_node()
+        npm_bin = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+        use_live_node = bool(node_bin and node_major is not None and node_major >= 20 and npm_bin)
+        run_env = dict(os.environ)
+        if not use_live_node:
+            shim_dir = self._make_npm_fallback_shim()
+            run_env["PATH"] = str(shim_dir)
+            sys.stderr.write(
+                f"[test_stack_adapters] live Node>=20+npm unavailable (node={node_ver}, npm={npm_bin}); "
+                "using deterministic PATH shim without skipping.\n"
+            )
+
+        out = self._make_dir("st-std-out-")
+
+        # 1. Exact #42 reproducer: empty Node suite with installed files UNCHANGED -> FAIL zero_tests_discovered, never READY
+        empty_proj = self._make_dir("st-empty-node-")
+        (empty_proj / "package.json").write_text(
+            json.dumps({"name": "empty-suite", "scripts": {"test": "node --test"}}),
+            encoding="utf-8",
+        )
+        (empty_proj / "package-lock.json").write_text("{}", encoding="utf-8")
+        empty_plan = out / "empty-plan.json"
+        plan_proc = _run_py(KIT / "tools/kit.py", "plan", empty_proj, "--check", "node-test", "--plan-out", empty_plan)
+        self.assertIn("require_executed_tests=true", plan_proc.stdout)
+        plan_data = json.loads(empty_plan.read_text(encoding="utf-8"))
+        self.assertEqual(plan_data["checks"][0]["kind"], "command")
+        self.assertIs(plan_data["checks"][0]["require_executed_tests"], True)
+        self.assertEqual(plan_data["checks"][0]["skip_policy"], "forbid")
+        self.assertEqual(plan_data["runner_settings"]["node-test"]["expected_evidence"], "executed_tests_stdout")
+        _run_py(KIT / "tools/kit.py", "apply", empty_proj, "--plan", empty_plan)
+
+        # Installed files are executed UNCHANGED (no editing of .agent-harness/checks.json or verify.py)
+        empty_v = _run_py(empty_proj / ".agent-harness/verify.py", code=1, env=run_env)
+        empty_rec = json.loads(empty_v.stdout)
+        self.assertEqual(empty_rec["status"], "FAIL")
+        self.assertEqual(empty_rec["results"][0]["reason"], "zero_tests_discovered")
+        self.assertEqual(empty_rec["results"][0]["tests_discovered"], 0)
+        self.assertEqual(empty_rec["results"][0]["tests_executed"], 0)
+        empty_rec_path = out / "empty-rec.json"
+        empty_rec_path.write_text(empty_v.stdout, encoding="utf-8")
+        empty_st = json.loads(
+            _run_py(
+                KIT / "tools/kit.py", "status", empty_proj,
+                "--plan", empty_plan, "--receipt", empty_rec_path,
+            ).stdout
+        )
+        self.assertEqual(empty_st["state"], "APPLIED")
+        self.assertNotEqual(empty_st["state"], "READY")
+
+        # 2. Passing Node suite with explicit supported reporters (--test-reporter=spec and --test-reporter tap), UNCHANGED
+        for tag, script_cmd, exp_rep in (
+            ("spec", "node --test --test-reporter=spec", "node_spec"),
+            ("tap", "node --test --test-reporter tap", "node_tap"),
+        ):
+            pass_proj = self._make_dir(f"st-pass-{tag}-")
+            (pass_proj / "package.json").write_text(
+                json.dumps({"name": f"pass-{tag}", "scripts": {"test": script_cmd}}),
+                encoding="utf-8",
+            )
+            (pass_proj / "package-lock.json").write_text("{}", encoding="utf-8")
+            (pass_proj / "app.test.mjs").write_text(
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+                "test('passes', () => { assert.equal(2 + 2, 4); });\n",
+                encoding="utf-8",
+            )
+            pass_plan = out / f"pass-{tag}-plan.json"
+            _run_py(KIT / "tools/kit.py", "plan", pass_proj, "--check", "node-test", "--plan-out", pass_plan)
+            pdata = json.loads(pass_plan.read_text(encoding="utf-8"))
+            self.assertEqual(pdata["runner_settings"]["node-test"]["detected_reporter"], exp_rep)
+            self.assertEqual(pdata["setup_requirements"], [])
+            _run_py(KIT / "tools/kit.py", "apply", pass_proj, "--plan", pass_plan)
+
+            pass_v = _run_py(pass_proj / ".agent-harness/verify.py", code=0, env=run_env)
+            pass_rec = json.loads(pass_v.stdout)
+            self.assertEqual(pass_rec["status"], "PASS")
+            self.assertEqual(pass_rec["results"][0]["reporter"], exp_rep)
+            self.assertEqual(pass_rec["results"][0]["tests_executed"], 1)
+            pass_rec_path = out / f"pass-{tag}-rec.json"
+            pass_rec_path.write_text(pass_v.stdout, encoding="utf-8")
+            pass_st = json.loads(
+                _run_py(
+                    KIT / "tools/kit.py", "status", pass_proj,
+                    "--plan", pass_plan, "--receipt", pass_rec_path,
+                ).stdout
+            )
+            self.assertEqual(pass_st["state"], "READY")
+            self.assertEqual(pass_st["invalidation_reasons"], [])
+
+        # 3. Legitimate build-only check remains usable with installed files UNCHANGED -> PASS & READY
+        build_proj = self._make_dir("st-build-only-")
+        (build_proj / "package.json").write_text(
+            json.dumps({"name": "build-only", "scripts": {"build": "node -e \"console.log('built ok')\""}}),
+            encoding="utf-8",
+        )
+        (build_proj / "package-lock.json").write_text("{}", encoding="utf-8")
+        build_plan = out / "build-plan.json"
+        _run_py(KIT / "tools/kit.py", "plan", build_proj, "--check", "node-build", "--plan-out", build_plan)
+        bdata = json.loads(build_plan.read_text(encoding="utf-8"))
+        self.assertIs(bdata["checks"][0]["require_executed_tests"], False)
+        self.assertEqual(bdata["runner_settings"]["node-build"]["expected_evidence"], "exit_code_only")
+        _run_py(KIT / "tools/kit.py", "apply", build_proj, "--plan", build_plan)
+
+        build_v = _run_py(build_proj / ".agent-harness/verify.py", code=0, env=run_env)
+        build_rec = json.loads(build_v.stdout)
+        self.assertEqual(build_rec["status"], "PASS")
+        self.assertNotIn("tests_executed", build_rec["results"][0])
+        build_rec_path = out / "build-rec.json"
+        build_rec_path.write_text(build_v.stdout, encoding="utf-8")
+        build_st = json.loads(
+            _run_py(
+                KIT / "tools/kit.py", "status", build_proj,
+                "--plan", build_plan, "--receipt", build_rec_path,
+            ).stdout
+        )
+        self.assertEqual(build_st["state"], "READY")
+
+        # 4. Unrecognized custom test script reports missing setup at plan and fails closed at runtime (unknown_test_output)
+        unrec_proj = self._make_dir("st-unrec-node-")
+        (unrec_proj / "package.json").write_text(
+            json.dumps({"name": "custom-test", "scripts": {"test": "node -e \"console.log('custom ok')\""}}),
+            encoding="utf-8",
+        )
+        (unrec_proj / "package-lock.json").write_text("{}", encoding="utf-8")
+        unrec_plan = out / "unrec-plan.json"
+        unrec_plan_out = _run_py(
+            KIT / "tools/kit.py", "plan", unrec_proj, "--check", "node-test", "--plan-out", unrec_plan
+        ).stdout
+        self.assertIn("Setup requirements (", unrec_plan_out)
+        udata = json.loads(unrec_plan.read_text(encoding="utf-8"))
+        self.assertTrue(any("node-test:" in r for r in udata["setup_requirements"]))
+        _run_py(KIT / "tools/kit.py", "apply", unrec_proj, "--plan", unrec_plan)
+
+        unrec_v = _run_py(unrec_proj / ".agent-harness/verify.py", code=1, env=run_env)
+        unrec_rec = json.loads(unrec_v.stdout)
+        self.assertEqual(unrec_rec["status"], "FAIL")
+        self.assertEqual(unrec_rec["results"][0]["reason"], "unknown_test_output")
+        unrec_rec_path = out / "unrec-rec.json"
+        unrec_rec_path.write_text(unrec_v.stdout, encoding="utf-8")
+        unrec_st = json.loads(
+            _run_py(
+                KIT / "tools/kit.py", "status", unrec_proj,
+                "--plan", unrec_plan, "--receipt", unrec_rec_path,
+            ).stdout
+        )
+        self.assertEqual(unrec_st["state"], "APPLIED")

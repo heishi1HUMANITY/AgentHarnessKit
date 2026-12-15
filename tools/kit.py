@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import stat
 import sys
 
@@ -111,7 +113,7 @@ def regular(path):
         return False
 
 
-def node_scripts(root, notes):
+def _read_node_scripts_map(root, notes):
     try:
         with (root / "package.json").open("rb") as handle:
             raw = handle.read(1024 * 1024 + 1)
@@ -121,10 +123,82 @@ def node_scripts(root, notes):
         scripts = package.get("scripts", {})
         if not isinstance(scripts, dict):
             raise ValueError
-        return {k for k, v in scripts.items() if isinstance(v, str) and v.strip()}
+        return {k: v for k, v in scripts.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
     except (AttributeError, OSError, ValueError, RecursionError):
         notes.append("Review package.json manually (invalid, unreadable or larger than 1 MiB).")
-        return set()
+        return {}
+
+
+def node_scripts(root, notes):
+    return set(_read_node_scripts_map(root, notes).keys())
+
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+
+
+def _classify_node_test_script(script_text):
+    """Classify package.json scripts.test into fixed non-leaking enums and booleans."""
+    if not isinstance(script_text, str) or not script_text.strip():
+        return {"reporter": "unrecognized", "mentions_junit_path": False}
+    mentions_junit_path = "build/junit-node-test.xml" in script_text.lower().replace("\\", "/")
+    try:
+        tokens = shlex.split(script_text, posix=True)
+    except ValueError:
+        tokens = script_text.split()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "cross-env":
+            idx += 1
+            continue
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return {"reporter": "unrecognized", "mentions_junit_path": mentions_junit_path}
+
+    cmd = Path(tokens[idx]).name.lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if cmd.endswith(suffix):
+            cmd = cmd[:-len(suffix)]
+            break
+    rest = tokens[idx + 1:]
+
+    if cmd in ("npx", "pnpx", "bunx") and rest:
+        sub_idx = 0
+        while sub_idx < len(rest) and rest[sub_idx].startswith("-"):
+            sub_idx += 1
+        if sub_idx < len(rest):
+            cmd = Path(rest[sub_idx]).name.lower()
+            rest = rest[sub_idx + 1:]
+
+    if cmd in ("node", "nodejs") and "--test" in rest:
+        reporters = []
+        r_idx = 0
+        while r_idx < len(rest):
+            arg = rest[r_idx]
+            if arg.startswith("--test-reporter="):
+                reporters.append(arg.split("=", 1)[1].strip().lower())
+            elif arg == "--test-reporter" and r_idx + 1 < len(rest):
+                reporters.append(rest[r_idx + 1].strip().lower())
+                r_idx += 1
+            r_idx += 1
+        if not reporters:
+            return {"reporter": "node_test_default", "mentions_junit_path": mentions_junit_path}
+        if "spec" in reporters:
+            return {"reporter": "node_spec", "mentions_junit_path": mentions_junit_path}
+        if "tap" in reporters:
+            return {"reporter": "node_tap", "mentions_junit_path": mentions_junit_path}
+        if "junit" in reporters:
+            return {"reporter": "node_junit", "mentions_junit_path": mentions_junit_path}
+        return {"reporter": "node_unsupported_reporter", "mentions_junit_path": mentions_junit_path}
+
+    if cmd in ("jest", "vitest"):
+        return {"reporter": "jest_vitest", "mentions_junit_path": mentions_junit_path}
+    if cmd == "mocha":
+        return {"reporter": "mocha", "mentions_junit_path": mentions_junit_path}
+    return {"reporter": "unrecognized", "mentions_junit_path": mentions_junit_path}
 
 
 def stacks_at(root):
@@ -157,50 +231,375 @@ def inspect_root(root):
         except OSError:
             notes.append(f"Could not inspect {name}.")
     checks = {}
+    candidate_specs = {}
     if "Node" in stacks:
-        managers = [tool for lock, tool in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
-                    ("package-lock.json", "npm"), ("bun.lock", "bun"), ("bun.lockb", "bun"))
-                    if lock in names]
+        lock_pairs = [
+            (lock, tool)
+            for lock, tool in (
+                ("pnpm-lock.yaml", "pnpm"),
+                ("yarn.lock", "yarn"),
+                ("package-lock.json", "npm"),
+                ("bun.lock", "bun"),
+                ("bun.lockb", "bun"),
+            )
+            if lock in names
+        ]
+        managers = [tool for _, tool in lock_pairs]
         if len(set(managers)) > 1:
             notes.append("Multiple Node lockfile families. Resolve the package manager with the owner.")
         else:
             manager = managers[0] if managers else "npm"
+            node_lockfile = lock_pairs[0][0] if lock_pairs else None
             if not managers:
                 notes.append("No Node lockfile detected. Confirm npm before selecting a check.")
-            scripts = node_scripts(root, notes)
+            script_map = _read_node_scripts_map(root, notes)
             for name in ("lint", "typecheck", "test", "build"):
-                if name in scripts:
-                    checks["node-" + name] = [manager, "run", name]
+                if name in script_map:
+                    cid = "node-" + name
+                    checks[cid] = [manager, "run", name]
+                    spec = {
+                        "stack": "Node",
+                        "role": name,
+                        "default_kind": "command",
+                        "supports_stdout_parser": name == "test",
+                        "junit_flag": None,
+                        "package_manager": manager,
+                        "lockfile": node_lockfile,
+                    }
+                    if name == "test":
+                        cls = _classify_node_test_script(script_map[name])
+                        spec["detected_reporter"] = cls["reporter"]
+                        spec["mentions_default_junit_path"] = cls["mentions_junit_path"]
+                    candidate_specs[cid] = spec
     if "Python" in stacks and ("tests" in names or "pytest.ini" in names):
         checks["pytest"] = ["{python}", "-m", "pytest"]
+        py_lock = next((lf for lf in ("uv.lock", "poetry.lock") if lf in names), None)
+        candidate_specs["pytest"] = {
+            "stack": "Python",
+            "role": "test",
+            "default_kind": "command",
+            "supports_stdout_parser": True,
+            "junit_flag": "--junitxml",
+            "lockfile": py_lock,
+        }
         notes.append("Confirm the Python test framework and interpreter.")
     if "Rust" in stacks:
         checks["rust-test"] = ["cargo", "test", "--workspace"]
-        if "Cargo.lock" in names:
+        rust_lock = "Cargo.lock" if "Cargo.lock" in names else None
+        if rust_lock:
             checks["rust-test"].append("--locked")
+        candidate_specs["rust-test"] = {
+            "stack": "Rust",
+            "role": "test",
+            "default_kind": "command",
+            "supports_stdout_parser": True,
+            "junit_flag": None,
+            "lockfile": rust_lock,
+        }
     if "Go" in stacks:
         checks["go-test"] = ["go", "test", "./..."]
+        candidate_specs["go-test"] = {
+            "stack": "Go",
+            "role": "test",
+            "default_kind": "command",
+            "supports_stdout_parser": True,
+            "junit_flag": None,
+            "lockfile": "go.sum" if "go.sum" in names else None,
+        }
     if ".NET" in stacks:
         solutions = [p for p in stacks[".NET"] if p.endswith((".sln", ".slnx"))]
         if len(solutions or stacks[".NET"]) == 1:
             checks["dotnet-test"] = ["dotnet", "test", (solutions or stacks[".NET"])[0]]
+            candidate_specs["dotnet-test"] = {
+                "stack": ".NET",
+                "role": "test",
+                "default_kind": "command",
+                "supports_stdout_parser": True,
+                "junit_flag": None,
+            }
         else:
             notes.append("Choose the .NET solution or test project explicitly.")
     if "JVM / Gradle" in stacks and names.intersection({"gradlew", "gradlew.bat"}):
         checks["gradle-test"] = ["gradlew", "test"]
+        candidate_specs["gradle-test"] = {
+            "stack": "JVM / Gradle",
+            "role": "test",
+            "default_kind": "junit",
+            "supports_stdout_parser": False,
+            "junit_flag": None,
+            "wrapper": "gradlew",
+        }
     if "JVM / Maven" in stacks:
         wrapper = names.intersection({"mvnw", "mvnw.cmd"})
         checks["maven-test"] = ["mvnw" if wrapper else "mvn", "test"]
+        candidate_specs["maven-test"] = {
+            "stack": "JVM / Maven",
+            "role": "test",
+            "default_kind": "command",
+            "supports_stdout_parser": True,
+            "junit_flag": None,
+            "wrapper": "mvnw" if wrapper else None,
+        }
     php_info = discover_php(root, names, stacks, checks, notes)
+    if php_info is not None:
+        for cid in ("composer-test", "laravel-test", "pest", "phpunit"):
+            if cid in checks:
+                php_spec = {
+                    "stack": "PHP",
+                    "role": "test",
+                    "default_kind": "junit",
+                    "supports_stdout_parser": False,
+                    "junit_flag": None if cid == "composer-test" else "--log-junit",
+                    "php_kind": php_info["kind"],
+                    "vendor_present": bool(php_info["vendor_present"]),
+                    "required_separately": "Node" in stacks,
+                }
+                if cid == "composer-test":
+                    php_spec["composer_test_junit_configured"] = bool(
+                        php_info.get("test_script_has_junit")
+                        and php_info.get("test_script_mentions_default_junit_path")
+                    )
+                candidate_specs[cid] = php_spec
     from tools.stack_discovery import discover_stacks
 
     stack_discovery = discover_stacks(root, names, stacks, nested)
     result = {"root": str(root), "mode": "existing" if names - {".git"} else "empty",
               "stacks": stacks, "nested": nested, "review": [p for p in GUIDES if p in names],
-              "candidates": checks, "notes": notes, "stack_discovery": stack_discovery}
+              "candidates": checks, "candidate_specs": candidate_specs,
+              "notes": notes, "stack_discovery": stack_discovery}
     if php_info is not None:
         result["php"] = php_info
     return result
+
+
+def _default_candidate_spec(key):
+    if key in ("node-build", "node-lint", "node-typecheck"):
+        return {
+            "stack": "Node",
+            "role": key.split("-", 1)[1],
+            "default_kind": "command",
+            "supports_stdout_parser": False,
+            "junit_flag": None,
+        }
+    if key in ("laravel-test", "pest", "phpunit"):
+        return {
+            "stack": "PHP",
+            "role": "test",
+            "default_kind": "junit",
+            "supports_stdout_parser": False,
+            "junit_flag": "--log-junit",
+        }
+    if key in ("composer-test", "gradle-test"):
+        return {
+            "stack": "PHP" if key == "composer-test" else "JVM / Gradle",
+            "role": "test",
+            "default_kind": "junit",
+            "supports_stdout_parser": False,
+            "junit_flag": None,
+        }
+    return {
+        "stack": "unknown",
+        "role": "test",
+        "default_kind": "command",
+        "supports_stdout_parser": True,
+        "junit_flag": "--junitxml" if key == "pytest" else None,
+    }
+
+
+def _resolve_planned_checks(
+    inventory,
+    requested,
+    *,
+    effective_policy=None,
+    active_exceptions=None,
+):
+    """Resolve evidence-aware v2 checks, scope, runner settings, and deterministic setup requirements."""
+    candidates = inventory["candidates"]
+    if len(set(requested)) != len(requested) or set(requested) - candidates.keys():
+        raise ValueError("Unknown or duplicate --check. Choose IDs from assess.")
+
+    candidate_specs = inventory.get("candidate_specs") or {}
+    eff_reqs = {}
+    cmd_exc_ids = set()
+    scope = None
+    if effective_policy is not None:
+        scope = effective_policy["scope"]
+        mandatory_ids = [req["id"] for req in effective_policy.get("mandatory_checks", [])]
+        missing_mandatory = [cid for cid in mandatory_ids if cid not in requested]
+        if missing_mandatory:
+            not_discovered = [cid for cid in missing_mandatory if cid not in candidates]
+            detail = ", ".join(f"missing_mandatory_check:{cid}" for cid in missing_mandatory)
+            if not_discovered:
+                detail += f" (not discovered in target: {', '.join(not_discovered)})"
+            raise ValueError(f"Selected checks do not satisfy policy: {detail}")
+        eff_reqs = effective_check_requirements(effective_policy, active_exceptions)
+        exc_list = (
+            active_exceptions
+            if active_exceptions is not None
+            else effective_policy.get("active_exceptions", [])
+        )
+        cmd_exc_ids = {
+            exc.get("check_id")
+            for exc in exc_list
+            if isinstance(exc, dict) and exc.get("allow_min_evidence") == "command"
+        }
+
+    rendered_checks = []
+    runner_settings = {}
+    setup_requirements = []
+
+    def add_setup(msg):
+        if msg not in setup_requirements:
+            setup_requirements.append(msg)
+
+    for key in requested:
+        spec = dict(_default_candidate_spec(key))
+        if isinstance(candidate_specs.get(key), dict):
+            spec.update(candidate_specs[key])
+        role = spec["role"]
+        default_kind = spec["default_kind"]
+        supports_stdout = bool(spec["supports_stdout_parser"])
+        junit_flag = spec.get("junit_flag")
+        req = eff_reqs.get(key)
+
+        if req is not None and req["min_evidence"] == "junit":
+            kind = "junit"
+        elif req is not None and req["min_evidence"] == "command" and key in cmd_exc_ids:
+            kind = "command"
+        else:
+            kind = default_kind
+
+        argv = list(candidates[key])
+        settings = {
+            "stack": spec.get("stack"),
+            "role": role,
+        }
+        for meta_key in (
+            "package_manager",
+            "lockfile",
+            "wrapper",
+            "detected_reporter",
+            "php_kind",
+            "vendor_present",
+            "required_separately",
+        ):
+            if meta_key in spec:
+                settings[meta_key] = spec[meta_key]
+
+        if kind == "junit":
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", key):
+                raise ValueError(f"Invalid check id for JUnit report path: {key!r}")
+            report_path = f"build/junit-{key}.xml"
+            skip_policy = req["skip_policy"] if req is not None else "forbid"
+            if junit_flag == "--log-junit":
+                if "--log-junit" not in argv and not any(a.startswith("--log-junit=") for a in argv):
+                    argv.extend(["--log-junit", report_path])
+            elif junit_flag == "--junitxml":
+                if "--junitxml" not in argv and not any(a.startswith("--junitxml=") for a in argv):
+                    argv.extend(["--junitxml", report_path])
+            check_entry = {
+                "id": key,
+                "argv": argv,
+                "kind": "junit",
+                "report_path": report_path,
+                "skip_policy": skip_policy,
+            }
+            settings["expected_evidence"] = "fresh_junit_xml"
+            settings["report_path"] = report_path
+            if junit_flag is not None:
+                settings["junit_flag"] = junit_flag
+
+            if spec.get("stack") == "PHP" and spec.get("vendor_present") is False:
+                add_setup(
+                    f"{key}: PHP vendor/ directory is missing; install Composer dependencies before running verify.py."
+                )
+            if key == "composer-test" and not spec.get("composer_test_junit_configured", False):
+                add_setup(
+                    f"{key}: requires fresh JUnit XML at {report_path}; configure composer.json scripts.test to emit JUnit XML to that path."
+                )
+            elif key == "gradle-test":
+                add_setup(
+                    f"{key}: requires fresh JUnit XML at {report_path}; configure Gradle test reporting to write JUnit XML to that path."
+                )
+            elif key == "node-test" and not spec.get("mentions_default_junit_path", False):
+                add_setup(
+                    f"{key}: policy requires fresh JUnit XML at {report_path}; configure package.json scripts.test to write JUnit XML to that path."
+                )
+            elif junit_flag is None and key not in ("composer-test", "gradle-test", "node-test"):
+                add_setup(
+                    f"{key}: policy requires fresh JUnit XML at {report_path}; configure the runner to write JUnit XML to that path."
+                )
+        else:
+            if role == "test" and supports_stdout:
+                require_tests = True
+                skip_policy = req["skip_policy"] if req is not None else "forbid"
+                check_entry = {
+                    "id": key,
+                    "argv": argv,
+                    "kind": "command",
+                    "skip_policy": skip_policy,
+                    "require_executed_tests": True,
+                }
+                settings["expected_evidence"] = "executed_tests_stdout"
+                if key == "node-test":
+                    rep = spec.get("detected_reporter", "unrecognized")
+                    if rep in ("unrecognized", "node_unsupported_reporter", "node_junit"):
+                        add_setup(
+                            f"{key}: package.json scripts.test does not use a supported executed-test reporter "
+                            "(node --test with spec/tap, jest, vitest, or mocha); configure a supported reporter or JUnit XML before running verify.py."
+                        )
+            else:
+                check_entry = {
+                    "id": key,
+                    "argv": argv,
+                    "kind": "command",
+                }
+                if req is not None:
+                    check_entry["skip_policy"] = req["skip_policy"]
+                check_entry["require_executed_tests"] = False
+                settings["expected_evidence"] = "exit_code_only"
+                if spec.get("stack") == "PHP" and spec.get("vendor_present") is False:
+                    add_setup(
+                        f"{key}: PHP vendor/ directory is missing; install Composer dependencies before running verify.py."
+                    )
+
+        rendered_checks.append(check_entry)
+        runner_settings[key] = settings
+
+    return rendered_checks, scope, runner_settings, setup_requirements
+
+
+def _missing_host_tools_for_checks(root, checks):
+    """Inspect current host PATH for selected check executables (preview-only; never hashed into plan)."""
+    missing = []
+    seen = set()
+    for chk in checks:
+        cid = chk["id"]
+        argv = chk["argv"]
+        if not argv:
+            continue
+        exe = argv[0]
+        if exe == "{python}":
+            continue
+        norm0 = exe.replace("\\", "/")
+        if norm0.startswith("vendor/bin/"):
+            continue
+        if exe in ("gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"):
+            continue
+        if "/" in exe or "\\" in exe:
+            continue
+        found = shutil.which(exe)
+        if not found and os.name == "nt":
+            for ext in (".cmd", ".bat", ".exe"):
+                found = shutil.which(exe + ext)
+                if found:
+                    break
+        if not found:
+            entry = f"{exe} (required for {cid})"
+            if entry not in seen:
+                seen.add(entry)
+                missing.append(entry)
+    return missing
 
 
 def _render_files(
@@ -212,12 +611,15 @@ def _render_files(
     policy_digest=None,
     active_exceptions=None,
 ):
-    candidates = inventory["candidates"]
-    if len(set(requested)) != len(requested) or set(requested) - candidates.keys():
-        raise ValueError("Unknown or duplicate --check. Choose IDs from assess.")
+    rendered_checks, scope, _runner_settings, _setup_requirements = _resolve_planned_checks(
+        inventory,
+        requested,
+        effective_policy=effective_policy,
+        active_exceptions=active_exceptions,
+    )
 
     if effective_policy is None:
-        config = {"version": 1, "checks": [{"id": key, "argv": candidates[key]} for key in requested]}
+        config = {"version": 2, "checks": rendered_checks}
     else:
         expected_digest = _canonical_sha256(effective_policy)
         if policy_digest is None:
@@ -225,47 +627,9 @@ def _render_files(
         elif policy_digest != expected_digest:
             raise ValueError("Policy digest mismatch with effective policy.")
 
-        mandatory_ids = [req["id"] for req in effective_policy.get("mandatory_checks", [])]
-        missing_mandatory = [cid for cid in mandatory_ids if cid not in requested]
-        if missing_mandatory:
-            not_discovered = [cid for cid in missing_mandatory if cid not in candidates]
-            detail = ", ".join(f"missing_mandatory_check:{cid}" for cid in missing_mandatory)
-            if not_discovered:
-                detail += f" (not discovered in target: {', '.join(not_discovered)})"
-            raise ValueError(f"Selected checks do not satisfy policy: {detail}")
-
-        eff_reqs = effective_check_requirements(effective_policy, active_exceptions)
-        rendered_checks = []
-        for key in requested:
-            req = eff_reqs.get(key)
-            if req is not None:
-                if req["min_evidence"] == "junit":
-                    if not re.fullmatch(r"[A-Za-z0-9._-]+", key):
-                        raise ValueError(f"Invalid check id for JUnit report path: {key!r}")
-                    rendered_checks.append({
-                        "id": key,
-                        "argv": candidates[key],
-                        "kind": "junit",
-                        "report_path": f"build/junit-{key}.xml",
-                        "skip_policy": req["skip_policy"],
-                    })
-                else:
-                    rendered_checks.append({
-                        "id": key,
-                        "argv": candidates[key],
-                        "kind": "command",
-                        "skip_policy": req["skip_policy"],
-                    })
-            else:
-                rendered_checks.append({
-                    "id": key,
-                    "argv": candidates[key],
-                    "kind": "command",
-                    "skip_policy": "forbid",
-                })
         config = {
             "version": 2,
-            "scope": effective_policy["scope"],
+            "scope": scope,
             "policy_digest": policy_digest,
             "checks": rendered_checks,
         }
@@ -454,8 +818,13 @@ def build_plan_artifact(
         policy_digest=policy_digest,
         active_exceptions=active_exceptions,
     )
+    checks, scope, runner_settings, setup_requirements = _resolve_planned_checks(
+        inventory,
+        requested,
+        effective_policy=effective_policy,
+        active_exceptions=active_exceptions,
+    )
     layout = inspect_harness_layout(root, kit_root=KIT)
-    checks = [{"id": key, "argv": inventory["candidates"][key]} for key in requested]
     preserved_paths = sorted(
         (["AGENTS.md"] if "AGENTS.md" not in files else [])
         + ([BUNDLE_DIR] if layout["bundle_only"] else [])
@@ -470,7 +839,11 @@ def build_plan_artifact(
         "scaffold_only": bool(scaffold_only),
         "outputs": {name: _sha256_bytes(contents.encode("utf-8")) for name, contents in sorted(files.items())},
         "preserved_paths": preserved_paths,
+        "runner_settings": runner_settings,
+        "setup_requirements": setup_requirements,
     }
+    if scope is not None:
+        body["scope"] = scope
     if policy_digest is not None:
         body["policy_digest"] = policy_digest
     body["plan_digest"] = compute_plan_digest(body)
@@ -505,7 +878,7 @@ def validate_plan_artifact(
         "version", "kit_version", "target_root_sha256", "template_digests",
         "input_snapshot", "checks", "scaffold_only", "outputs", "preserved_paths", "plan_digest",
     }
-    optional = {"policy_digest"}
+    optional = {"policy_digest", "scope", "runner_settings", "setup_requirements"}
     if (
         not isinstance(plan_data, dict)
         or not required.issubset(plan_data.keys())
@@ -542,6 +915,29 @@ def validate_plan_artifact(
         if pd is not None and not _is_sha256_hex(pd):
             return _fail("invalid_plan_artifact", "Invalid install plan policy_digest.")
 
+    if "scope" in plan_data:
+        sc = plan_data["scope"]
+        if sc is not None and (not isinstance(sc, str) or not sc.strip()):
+            return _fail("invalid_plan_artifact", "Invalid install plan scope.")
+
+    if "runner_settings" in plan_data:
+        rs = plan_data["runner_settings"]
+        if not isinstance(rs, dict):
+            return _fail("invalid_plan_artifact", "Invalid install plan runner_settings.")
+        for rk, rv in rs.items():
+            if not isinstance(rk, str) or not rk.strip() or not isinstance(rv, dict):
+                return _fail("invalid_plan_artifact", "Invalid install plan runner_settings entry.")
+            for sk, sv in rv.items():
+                if not isinstance(sk, str) or not sk.strip():
+                    return _fail("invalid_plan_artifact", "Invalid install plan runner_settings key.")
+                if sv is not None and not isinstance(sv, (str, int, bool)):
+                    return _fail("invalid_plan_artifact", "Invalid install plan runner_settings value.")
+
+    if "setup_requirements" in plan_data:
+        sr = plan_data["setup_requirements"]
+        if not isinstance(sr, list) or not all(isinstance(x, str) and bool(x.strip()) for x in sr):
+            return _fail("invalid_plan_artifact", "Invalid install plan setup_requirements.")
+
     if compute_plan_digest(plan_data) != plan_data["plan_digest"]:
         return _fail("invalid_plan_digest", "Plan digest mismatch (plan was tampered with).")
 
@@ -549,10 +945,12 @@ def validate_plan_artifact(
     if not isinstance(checks, list):
         return _fail("invalid_plan_artifact", "Plan checks must be a list.")
     seen_ids = set()
+    allowed_check_keys = {"id", "argv", "kind", "report_path", "skip_policy", "require_executed_tests"}
     for item in checks:
         if (
             not isinstance(item, dict)
-            or set(item.keys()) != {"id", "argv"}
+            or not {"id", "argv"}.issubset(item.keys())
+            or not set(item.keys()).issubset(allowed_check_keys)
             or not isinstance(item["id"], str)
             or not item["id"].strip()
             or item["id"] in seen_ids
@@ -561,6 +959,22 @@ def validate_plan_artifact(
             or not all(isinstance(arg, str) and bool(arg) and "\0" not in arg for arg in item["argv"])
         ):
             return _fail("invalid_plan_artifact", "Invalid check entry in install plan.")
+        ckind = item.get("kind", "command")
+        if ckind not in ("command", "junit"):
+            return _fail("invalid_plan_artifact", "Invalid check kind in install plan.")
+        if ckind == "junit":
+            rp = item.get("report_path")
+            if not isinstance(rp, str) or not rp.strip():
+                return _fail("invalid_plan_artifact", "JUnit check missing report_path in install plan.")
+            if "require_executed_tests" in item:
+                return _fail("invalid_plan_artifact", "JUnit check cannot set require_executed_tests in install plan.")
+        else:
+            if "report_path" in item:
+                return _fail("invalid_plan_artifact", "Command check cannot set report_path in install plan.")
+        if "skip_policy" in item and item["skip_policy"] not in ("forbid", "allow_partial"):
+            return _fail("invalid_plan_artifact", "Invalid check skip_policy in install plan.")
+        if "require_executed_tests" in item and type(item["require_executed_tests"]) is not bool:
+            return _fail("invalid_plan_artifact", "Invalid check require_executed_tests in install plan.")
         seen_ids.add(item["id"])
 
     if plan_data["scaffold_only"] and checks:
@@ -657,11 +1071,34 @@ def validate_plan_artifact(
             "stale_plan_checks_changed",
             "Resolved check commands changed since the plan was created; re-run plan.",
         )
-    live_checks = [{"id": key, "argv": live_inventory["candidates"][key]} for key in requested]
+    try:
+        live_checks, live_scope, live_runner_settings, live_setup_requirements = _resolve_planned_checks(
+            live_inventory,
+            requested,
+            effective_policy=effective_policy,
+            active_exceptions=active_exceptions,
+        )
+    except ValueError as exc:
+        return _fail("stale_plan_checks_changed", str(exc))
     if live_checks != checks:
         return _fail(
             "stale_plan_checks_changed",
             "Resolved check commands changed since the plan was created; re-run plan.",
+        )
+    if plan_data.get("scope") != live_scope:
+        return _fail(
+            "stale_plan_checks_changed",
+            "Resolved plan scope changed since the plan was created; re-run plan.",
+        )
+    if "runner_settings" in plan_data and plan_data["runner_settings"] != live_runner_settings:
+        return _fail(
+            "stale_plan_checks_changed",
+            "Resolved runner settings changed since the plan was created; re-run plan.",
+        )
+    if "setup_requirements" in plan_data and plan_data["setup_requirements"] != live_setup_requirements:
+        return _fail(
+            "stale_plan_checks_changed",
+            "Resolved setup requirements changed since the plan was created; re-run plan.",
         )
 
     try:
@@ -941,12 +1378,37 @@ def main(argv=None):
             active_exceptions=active_excs,
         )
         print(f"Target: {root}")
+        if plan_artifact.get("scope") is not None:
+            print(f"Scope: {plan_artifact['scope']} (policy_digest: {plan_artifact.get('policy_digest')})")
         if "AGENTS.md" not in files:
             print("Existing AGENTS.md preserved. Propose a separate link to the gate if needed.")
         if BUNDLE_DIR in plan_artifact["preserved_paths"]:
             print(f"Existing {BUNDLE_DIR} skill bundle preserved.")
         if args.scaffold_only:
             print("Scaffold-only plan selected. The generated gate will return NOT_RUN until configured.")
+        else:
+            planned_checks = plan_artifact["checks"]
+            print(f"Planned checks ({len(planned_checks)}):")
+            for chk in planned_checks:
+                ckind = chk.get("kind", "command")
+                if ckind == "junit":
+                    meta = f"junit, skip_policy={chk.get('skip_policy', 'forbid')}, report={chk['report_path']}"
+                else:
+                    req_str = str(bool(chk.get("require_executed_tests", False))).lower()
+                    meta = f"command, require_executed_tests={req_str}"
+                    if "skip_policy" in chk:
+                        meta += f", skip_policy={chk['skip_policy']}"
+                print(f"  - {chk['id']} [{meta}]: {' '.join(chk['argv'])}")
+            setup_reqs = plan_artifact.get("setup_requirements") or []
+            if setup_reqs:
+                print(f"Setup requirements ({len(setup_reqs)}):")
+                for req_msg in setup_reqs:
+                    print(f"  - {req_msg}")
+            missing_tools = _missing_host_tools_for_checks(root, planned_checks)
+            if missing_tools:
+                print(f"Missing host tools on PATH ({len(missing_tools)}):")
+                for tool_msg in missing_tools:
+                    print(f"  - {tool_msg}")
         for name, contents in files.items():
             sys.stdout.writelines(difflib.unified_diff([], contents.splitlines(True),
                                                        fromfile="/dev/null", tofile=name))

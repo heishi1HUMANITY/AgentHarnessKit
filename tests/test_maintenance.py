@@ -191,6 +191,18 @@ class MaintenanceTests(unittest.TestCase):
         invoke_kit("apply", proj, "--plan", plan_path)
         invoke_kit("bundle", proj, "--skill", "verification-gate", "--apply")
 
+        d_fresh = json.loads(invoke_kit("diagnose", proj).stdout)
+        self.assertEqual(d_fresh["status"], "CURRENT")
+        self.assertEqual(d_fresh["config_version"], 2)
+        self.assertEqual(d_fresh["adoption_mode"], "gate_and_bundle")
+        self.assertEqual(d_fresh["bundle_status"], "valid")
+        self.assertEqual(json.loads(invoke_kit("upgrade-plan", proj).stdout)["status"], "ALREADY_CURRENT")
+
+        # Seed a legacy v1 checks.json to exercise v1 -> v2 upgrade and drift rejection alongside bundle
+        (proj / ".agent-harness/checks.json").write_text(
+            json.dumps({"version": 1, "checks": [{"id": "pytest", "argv": ["{python}", "-m", "pytest"]}]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
         d1 = json.loads(invoke_kit("diagnose", proj).stdout)
         self.assertEqual(d1["status"], "OUTDATED")
         self.assertEqual(d1["adoption_mode"], "gate_and_bundle")

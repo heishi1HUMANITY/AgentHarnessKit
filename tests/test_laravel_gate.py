@@ -432,8 +432,10 @@ class LaravelGateTests(unittest.TestCase):
         invoke_kit("plan", ord_root, "--check", "node-build", "--plan-out", ord_plan)
         invoke_kit("apply", ord_root, "--plan", ord_plan)
         ord_cfg = json.loads((ord_root / ".agent-harness/checks.json").read_text(encoding="utf-8"))
-        self.assertEqual(ord_cfg["version"], 1)
+        self.assertEqual(ord_cfg["version"], 2)
         self.assertNotIn("policy_digest", ord_cfg)
+        self.assertEqual(ord_cfg["checks"][0]["kind"], "command")
+        self.assertIs(ord_cfg["checks"][0]["require_executed_tests"], False)
         rec_ord = self._run_verify_with_env(ord_root, code=0, path_dir=shims_npm_only)
         self.assertEqual(rec_ord["status"], "PASS")
         self.assertIsNone(rec_ord["policy_digest"])
@@ -442,3 +444,167 @@ class LaravelGateTests(unittest.TestCase):
         st_ord = json.loads(invoke_kit("status", ord_root, "--plan", ord_plan, "--receipt", rec_ord_path).stdout)
         self.assertEqual(st_ord["state"], "READY")
         self.assertEqual(st_ord["invalidation_reasons"], [])
+
+    def _make_php_npm_shims(self):
+        shim_dir = Path(mkdtemp(prefix="kit-lar-php-shims-"))
+        self.addCleanup(shutil.rmtree, shim_dir, ignore_errors=True)
+        helper = shim_dir / "fake_php_npm.py"
+        helper.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "tool = sys.argv[1]\n"
+            "args = sys.argv[2:]\n"
+            "if tool == 'php':\n"
+            "    mode = Path('php_mode.txt').read_text(encoding='utf-8').strip() if Path('php_mode.txt').exists() else 'fresh'\n"
+            "    report = None\n"
+            "    if '--log-junit' in args:\n"
+            "        idx = args.index('--log-junit')\n"
+            "        if idx + 1 < len(args):\n"
+            "            report = Path(args[idx + 1])\n"
+            "    if mode == 'fresh' and report is not None:\n"
+            "        report.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        report.write_text(\n"
+            "            '<testsuite><testcase classname=\"Tests\\\\Feature\\\\ViteTest\" name=\"test_api\"/></testsuite>\\n',\n"
+            "            encoding='utf-8',\n"
+            "        )\n"
+            "    raise SystemExit(0)\n"
+            "if tool == 'npm':\n"
+            "    print('vite production build ok')\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            (shim_dir / "php.bat").write_text(
+                f'@echo off\r\n"{sys.executable}" "{helper}" php %*\r\n',
+                encoding="utf-8",
+            )
+            (shim_dir / "npm.cmd").write_text(
+                f'@echo off\r\n"{sys.executable}" "{helper}" npm %*\r\n',
+                encoding="utf-8",
+            )
+        else:
+            for name in ("php", "npm"):
+                p = shim_dir / name
+                p.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{helper}" {name} "$@"\n', encoding="utf-8")
+                p.chmod(0o755)
+        return shim_dir
+
+    def test_laravel_vite_unchanged_installer_requires_fresh_php_junit_and_rejects_build_only(self):
+        root = Path(mkdtemp(prefix="kit-lar-vite-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        out = Path(mkdtemp(prefix="kit-lar-vite-out-"))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+
+        # Laravel + Vite project without composer scripts.test -> primary PHP runner is laravel-test
+        (root / "composer.json").write_text(
+            json.dumps({"name": "demo/laravel-vite", "require": {"laravel/framework": "^11.0"}}),
+            encoding="utf-8",
+        )
+        (root / "artisan").write_text("#!/usr/bin/env php\n", encoding="utf-8")
+        (root / "bootstrap").mkdir()
+        (root / "bootstrap/app.php").write_text("<?php\n", encoding="utf-8")
+        (root / "vendor").mkdir()
+        (root / "package.json").write_text(
+            json.dumps({"name": "demo-vite", "scripts": {"build": "vite build"}}),
+            encoding="utf-8",
+        )
+        (root / "package-lock.json").write_text("{}", encoding="utf-8")
+        (root / "vite.config.js").write_text("export default {};\n", encoding="utf-8")
+
+        policy_path = out / "laravel-vite-policy.json"
+        policy_path.write_text(
+            json.dumps({
+                "version": 1,
+                "scope": "laravel-vite",
+                "owner": "platform-security",
+                "review_required": False,
+                "mandatory_checks": [
+                    {"id": "laravel-test", "min_evidence": "junit", "skip_policy": "forbid"},
+                    {"id": "node-build", "min_evidence": "command", "skip_policy": "forbid"},
+                ],
+            }, indent=2),
+            encoding="utf-8",
+        )
+
+        # 1. Frontend build alone cannot satisfy the mixed policy
+        bad_plan = out / "build-only.json"
+        bad_proc = invoke_kit("plan", root, "--check", "node-build", "--policy", policy_path, "--plan-out", bad_plan, code=1)
+        self.assertIn("missing_mandatory_check:laravel-test", bad_proc.stderr)
+        self.assertFalse(bad_plan.exists())
+
+        # 2. Plan & apply laravel-test + node-build -> installed files remain 100% UNCHANGED
+        plan_path = out / "plan.json"
+        plan_out = invoke_kit(
+            "plan", root, "--check", "laravel-test", "--check", "node-build",
+            "--policy", policy_path, "--plan-out", plan_path,
+        ).stdout
+        self.assertIn("Scope: laravel-vite", plan_out)
+        self.assertIn("--log-junit build/junit-laravel-test.xml", plan_out)
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan_data["scope"], "laravel-vite")
+        pchecks = {c["id"]: c for c in plan_data["checks"]}
+        self.assertEqual(
+            pchecks["laravel-test"]["argv"],
+            ["php", "artisan", "test", "--log-junit", "build/junit-laravel-test.xml"],
+        )
+        self.assertEqual(pchecks["laravel-test"]["kind"], "junit")
+        self.assertEqual(pchecks["laravel-test"]["report_path"], "build/junit-laravel-test.xml")
+        self.assertIs(pchecks["node-build"]["require_executed_tests"], False)
+        self.assertEqual(plan_data["runner_settings"]["laravel-test"]["junit_flag"], "--log-junit")
+        self.assertEqual(plan_data["setup_requirements"], [])
+
+        invoke_kit("apply", root, "--plan", plan_path, "--policy", policy_path)
+        shims = self._make_php_npm_shims()
+
+        # 3. Successful frontend build + missing PHP JUnit report -> PARTIAL (NOT_RUN/missing_report), cannot reach READY
+        (root / "php_mode.txt").write_text("missing\n", encoding="utf-8")
+        rec_missing = self._run_verify_with_env(root, "--policy", policy_path, code=2, path_dir=shims)
+        self.assertEqual(rec_missing["status"], "PARTIAL")
+        self.assertIn("laravel-test", rec_missing["missing_mandatory_ids"])
+        by_id = {r["id"]: r for r in rec_missing["results"]}
+        self.assertEqual(by_id["node-build"]["status"], "PASS")
+        self.assertEqual(by_id["laravel-test"]["status"], "NOT_RUN")
+        self.assertEqual(by_id["laravel-test"]["reason"], "missing_report")
+        rec_missing_path = out / "rec-missing.json"
+        rec_missing_path.write_text(json.dumps(rec_missing, indent=2), encoding="utf-8")
+        st_missing = json.loads(
+            invoke_kit("status", root, "--plan", plan_path, "--policy", policy_path, "--receipt", rec_missing_path).stdout
+        )
+        self.assertEqual(st_missing["state"], "APPLIED")
+
+        # 4. Successful frontend build + STALE PHP JUnit report -> FAIL (stale_report), cannot reach READY
+        (root / "build").mkdir(exist_ok=True)
+        (root / "build/junit-laravel-test.xml").write_text(
+            '<testsuite><testcase classname="Tests\\Feature\\OldTest" name="test_old"/></testsuite>\n',
+            encoding="utf-8",
+        )
+        (root / "php_mode.txt").write_text("stale\n", encoding="utf-8")
+        rec_stale = self._run_verify_with_env(root, "--policy", policy_path, code=1, path_dir=shims)
+        self.assertEqual(rec_stale["status"], "FAIL")
+        stale_by_id = {r["id"]: r for r in rec_stale["results"]}
+        self.assertEqual(stale_by_id["node-build"]["status"], "PASS")
+        self.assertEqual(stale_by_id["laravel-test"]["status"], "FAIL")
+        self.assertEqual(stale_by_id["laravel-test"]["reason"], "stale_report")
+        rec_stale_path = out / "rec-stale.json"
+        rec_stale_path.write_text(json.dumps(rec_stale, indent=2), encoding="utf-8")
+        st_stale = json.loads(
+            invoke_kit("status", root, "--plan", plan_path, "--policy", policy_path, "--receipt", rec_stale_path).stdout
+        )
+        self.assertEqual(st_stale["state"], "APPLIED")
+
+        # 5. Successful frontend build + FRESH PHP JUnit report -> PASS & READY (installed files unchanged)
+        (root / "php_mode.txt").write_text("fresh\n", encoding="utf-8")
+        rec_fresh = self._run_verify_with_env(root, "--policy", policy_path, code=0, path_dir=shims)
+        self.assertEqual(rec_fresh["status"], "PASS")
+        fresh_by_id = {r["id"]: r for r in rec_fresh["results"]}
+        self.assertEqual(fresh_by_id["node-build"]["status"], "PASS")
+        self.assertEqual(fresh_by_id["laravel-test"]["status"], "PASS")
+        self.assertEqual(fresh_by_id["laravel-test"]["tests_executed"], 1)
+        rec_fresh_path = out / "rec-fresh.json"
+        rec_fresh_path.write_text(json.dumps(rec_fresh, indent=2), encoding="utf-8")
+        st_fresh = json.loads(
+            invoke_kit("status", root, "--plan", plan_path, "--policy", policy_path, "--receipt", rec_fresh_path).stdout
+        )
+        self.assertEqual(st_fresh["state"], "READY")
+        self.assertEqual(st_fresh["invalidation_reasons"], [])

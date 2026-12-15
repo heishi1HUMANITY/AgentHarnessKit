@@ -7,6 +7,20 @@ from pathlib import Path
 MAX_MANIFEST_BYTES = 1024 * 1024
 
 
+def _classify_composer_test_script(raw_script):
+    """Return non-leaking booleans describing whether scripts.test configures JUnit output."""
+    if isinstance(raw_script, str):
+        joined = raw_script
+    elif isinstance(raw_script, list):
+        joined = " ".join(part for part in raw_script if isinstance(part, str))
+    else:
+        return False, False
+    lowered = joined.lower().replace("\\", "/")
+    has_junit = ("--log-junit" in lowered) or ("junit" in lowered)
+    mentions_default = "build/junit-composer-test.xml" in lowered
+    return has_junit, mentions_default
+
+
 def read_composer_metadata(root, notes):
     """Safely read non-secret metadata keys from composer.json without executing anything."""
     path = root / "composer.json"
@@ -22,15 +36,26 @@ def read_composer_metadata(root, notes):
         req = data.get("require") if isinstance(data.get("require"), dict) else {}
         req_dev = data.get("require-dev") if isinstance(data.get("require-dev"), dict) else {}
         scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+        has_junit, mentions_default = _classify_composer_test_script(scripts.get("test"))
         return {
             "type": str(data.get("type", "")).lower() or None,
             "require": sorted(k for k in req.keys() if isinstance(k, str)),
             "require_dev": sorted(k for k in req_dev.keys() if isinstance(k, str)),
             "scripts": sorted(k for k, v in scripts.items() if isinstance(k, str) and (isinstance(v, str) or isinstance(v, list))),
+            "test_script_has_junit": has_junit,
+            "test_script_mentions_default_junit_path": mentions_default,
         }
     except (OSError, ValueError, UnicodeDecodeError):
         notes.append("Review composer.json manually (invalid, unreadable or larger than 1 MiB).")
-        return {"invalid": True, "type": None, "require": [], "require_dev": [], "scripts": []}
+        return {
+            "invalid": True,
+            "type": None,
+            "require": [],
+            "require_dev": [],
+            "scripts": [],
+            "test_script_has_junit": False,
+            "test_script_mentions_default_junit_path": False,
+        }
 
 
 def discover_php(root, names, stacks, checks, notes):
@@ -145,6 +170,8 @@ def discover_php(root, names, stacks, checks, notes):
         "candidate_details": evidenced_runners,
         "quality_tools": tools,
         "container_context": containers,
+        "test_script_has_junit": bool((meta or {}).get("test_script_has_junit", False)),
+        "test_script_mentions_default_junit_path": bool((meta or {}).get("test_script_mentions_default_junit_path", False)),
         "required_stack_coverage": {
             "PHP": "required_separately",
             "inferred_from_node_build": False,
