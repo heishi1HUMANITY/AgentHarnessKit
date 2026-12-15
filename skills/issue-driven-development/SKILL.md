@@ -5,7 +5,7 @@ description: Executable nine-stage ticket delivery workflow with dependency-awar
 
 # Issue-driven delivery (`ticket-flow`)
 
-Use this skill when asked to pick the next ready issue, start a specific issue, resume an interrupted delivery, or prepare a plan-only proposal. Keep all backlog inspection read-only until authorized to implement.
+`ticket-flow` is **one optional, policy-configurable reference workflow** built on top of AgentHarnessKit (it is not required for core harness adoption or standalone [independent review](../independent-review/SKILL.md)). Use this skill when asked to pick the next ready issue, start a specific issue, resume an interrupted delivery, or prepare a plan-only proposal. Keep all backlog inspection read-only until authorized to implement.
 
 ## Entry modes and authorization
 
@@ -23,14 +23,15 @@ Distinguish the requested **mode** from the granted **authorization**:
 - **Checkpoints**: An open non-tracking checkpoint in an earlier configured phase blocks all work in later phases.
 - **Explicit phase order**: Rank phases by configured order (`Phase 0, Phase 1, Phase 2, Phase 3` by default, or `--phase-order`), then priority (`P0 > P1 > P2`), longest remaining path, distinct downstream count, and issue ID. Never sort by remote milestone number.
 
-## CLI entry point
+## CLI entry point and declarative configuration
 
-All commands run from the kit root (or with its path) using Python 3.10+ standard library only via [ticket_flow.py](../../tools/ticket_flow.py):
+All commands run from the kit root (or with its path) using Python 3.10+ standard library only via [ticket_flow.py](../../tools/ticket_flow.py). Customize GitHub Enterprise Server hosts, optional milestones, priority labels/order, branch prefixes, protected branch patterns, and verification commands via `--config <workflow.json>` or `.agent-harness/ticket-flow.json` (see [ticket-flow-config.schema.json](../../schemas/ticket-flow-config.schema.json); defaults preserve existing behavior):
 
 ```sh
 python tools/ticket_flow.py next --github
 python tools/ticket_flow.py next --github --issue 13
 python tools/ticket_flow.py graph --github
+python tools/ticket_flow.py next --github --config workflow-config.json --host ghe.example.com
 ```
 
 For offline or provider-neutral testing, pass `--fixture <path>` instead of `--github`. See [backlog.schema.json](../../schemas/backlog.schema.json) and [ticket-flow-state.schema.json](../../schemas/ticket-flow-state.schema.json).
@@ -54,9 +55,19 @@ Track progress in a local state file outside the repository working tree (e.g. a
 7. **`re_review` — Re-review the exact candidate**:
    Verify packet freshness (`packet-check`), regenerate a `re-review` packet for the updated candidate, and obtain independent approval on the exact diff and checks.
 8. **`pr_ci_merge` — PR, required CI, and authorized merge**:
-   Confirm the active approval matches `candidate_digest`. Prepare PR evidence with closing links (`deliver pr-body` via [delivery.py](../../tools/delivery.py)), acceptance mapping, check outcomes, and gaps. Require `ci_status == "PASS"` on the exact PR `head_sha` (or stop if CI is pending/failed/missing; CI fixes return to Stage 6). Stop cleanly (`awaiting_merge_authority`) unless `merge` authorization was explicitly granted.
+   Confirm the active approval matches `candidate_digest`. Prepare PR evidence with closing links (`deliver pr-body --out ...` via [delivery.py](../../tools/delivery.py)), create/reuse the PR via file/stdin-safe `deliver pr --body-file <file>` (rejecting shell control-character corruption), poll required CI on the exact `head_sha` (`deliver ci-wait`), and execute `deliver merge` only when `merge` authorization was explicitly granted (otherwise stop cleanly as `awaiting_merge_authority`).
 9. **`reconcile_close` — Confirm closure, sync base, clean up, report next**:
-   Confirm PR merge and issue closure, fast-forward/sync the local base, clean only owned merged branches/worktrees (`deliver cleanup --apply`), update the project board (see [issue-triage](../issue-triage/SKILL.md)), and run `next` to report newly unblocked work.
+   Confirm PR merge and issue closure, prune stale remote refs (`git fetch --prune`), fast-forward/sync the local base, clean only owned merged non-protected branches (`deliver cleanup --apply`), update the project board (see [issue-triage](../issue-triage/SKILL.md)), and run `next` to report newly unblocked work.
+
+```sh
+python tools/ticket_flow.py deliver branch --repo-root . --issue 13 --slug scoped-fix --design-approved
+python tools/ticket_flow.py deliver stage --repo-root . --path tools/delivery.py
+python tools/ticket_flow.py deliver pr-body --issue 13 --criteria "Acceptance verified" --out /tmp/pr-body.md
+python tools/ticket_flow.py deliver pr --branch feat/issue-13-scoped-fix --base main --head-sha abc1234 --title "Fix #13" --body-file /tmp/pr-body.md
+python tools/ticket_flow.py deliver ci-wait --pr 18 --head-sha abc1234 --github
+python tools/ticket_flow.py deliver merge --pr 18 --head-sha abc1234 --approval /tmp/approval.json --verification /tmp/checks.json --ci-result /tmp/ci.json --authorization merge --issue 13 --github
+python tools/ticket_flow.py deliver cleanup --repo-root . --base main --branch feat/issue-13-scoped-fix --owned feat/issue-13-scoped-fix --apply
+```
 
 ## Review packets and staleness
 

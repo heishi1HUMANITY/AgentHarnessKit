@@ -2,9 +2,20 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+from urllib.parse import urlparse
+
+from tools.workflow_config import (
+    DEFAULT_GITHUB_HOSTS,
+    DEFAULT_PRIORITY_LABELS,
+    DEFAULT_PRIORITY_ORDER,
+    DEFAULT_WAVE_PRIORITY,
+    validate_hostname,
+    validate_priority_config,
+)
 
 DEFAULT_PHASE_ORDER = ("Phase 0", "Phase 1", "Phase 2", "Phase 3")
 UNKNOWN_PHASE_RANK = 1_000_000
@@ -13,6 +24,34 @@ UNKNOWN_PRIORITY_RANK = 3
 CLAIMED_STATUSES = {"in_progress", "in progress", "claimed", "wip"}
 CLAIMED_LABELS = {"in-progress", "in progress", "claimed", "wip"}
 IGNORED_GROUP_LABELS = {"enhancement", "bug", "tracking", "checkpoint", "documentation", "docs"}
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@\s:/]+@)?([A-Za-z0-9.-]+):([^\s]+)$")
+
+
+def _resolve_priority_spec(priority_config=None):
+    norm = validate_priority_config(priority_config)
+    order = norm["order"]
+    labels = norm["labels"]
+    by_upper = {name.upper(): name for name in order}
+    ranks = {name: idx for idx, name in enumerate(order)}
+    label_to_prio = {}
+    all_label_aliases = set()
+    for name in order:
+        label_to_prio[name.lower()] = name
+        all_label_aliases.add(name.lower())
+        for alias in labels[name]:
+            low = alias.lower()
+            label_to_prio[low] = name
+            all_label_aliases.add(low)
+    return {
+        "order": order,
+        "by_upper": by_upper,
+        "ranks": ranks,
+        "unknown_rank": len(order),
+        "label_to_prio": label_to_prio,
+        "all_label_aliases": all_label_aliases,
+        "wave_priority": norm["wave_priority"],
+    }
 
 
 def _clean_str_list(values, field_name):
@@ -23,30 +62,28 @@ def _clean_str_list(values, field_name):
     return [v for v in values]
 
 
-def _extract_priority(raw_priority, labels, title):
+def _extract_priority(raw_priority, labels, title, priority_config=None):
+    spec = _resolve_priority_spec(priority_config)
     if raw_priority is not None:
         if not isinstance(raw_priority, str):
             raise ValueError("priority must be a string or null")
-        norm = raw_priority.strip().upper()
-        if norm not in PRIORITY_RANKS:
+        canon = spec["by_upper"].get(raw_priority.strip().upper())
+        if canon is None:
             raise ValueError(f"Unsupported priority: {raw_priority}")
-        return norm
+        return canon
     for label in labels:
         lower = label.strip().lower()
-        if lower in ("priority:p0", "p0"):
-            return "P0"
-        if lower in ("priority:p1", "p1"):
-            return "P1"
-        if lower in ("priority:p2", "p2"):
-            return "P2"
+        if lower in spec["label_to_prio"]:
+            return spec["label_to_prio"][lower]
     for match in re.findall(r"\[([^\]]+)\]", title):
-        upper = match.strip().upper()
-        if upper in PRIORITY_RANKS:
-            return upper
+        canon = spec["by_upper"].get(match.strip().upper())
+        if canon is not None:
+            return canon
     return None
 
 
-def _extract_group(raw_group, labels, title):
+def _extract_group(raw_group, labels, title, priority_config=None):
+    spec = _resolve_priority_spec(priority_config)
     if raw_group is not None:
         if not isinstance(raw_group, str):
             raise ValueError("group must be a string or null")
@@ -56,7 +93,7 @@ def _extract_group(raw_group, labels, title):
         lower = label.strip().lower()
         if lower.startswith("area:"):
             return lower
-        if lower.startswith("priority:") or lower in IGNORED_GROUP_LABELS:
+        if lower.startswith("priority:") or lower in spec["all_label_aliases"] or lower in IGNORED_GROUP_LABELS:
             continue
         if lower.startswith("phase"):
             continue
@@ -65,7 +102,7 @@ def _extract_group(raw_group, labels, title):
     for match in re.findall(r"\[([^\]]+)\]", title):
         token = match.strip()
         lower = token.lower()
-        if token.upper() in PRIORITY_RANKS:
+        if token.upper() in spec["by_upper"]:
             continue
         if lower == "checkpoint" or re.match(r"^phase\s+\d+$", lower):
             continue
@@ -114,7 +151,7 @@ def _normalize_open_prs(raw_prs):
     return normalized
 
 
-def normalize_snapshot(data):
+def normalize_snapshot(data, priority_config=None):
     """Validate and normalize a provider-neutral backlog snapshot."""
     if not isinstance(data, dict):
         raise ValueError("Backlog snapshot must be a JSON object")
@@ -191,8 +228,8 @@ def normalize_snapshot(data):
             status is not None and status.strip().lower() in CLAIMED_STATUSES
         ) or bool(lower_labels & CLAIMED_LABELS)
 
-        priority = _extract_priority(raw.get("priority"), labels, title)
-        group = _extract_group(raw.get("group"), labels, title)
+        priority = _extract_priority(raw.get("priority"), labels, title, priority_config=priority_config)
+        group = _extract_group(raw.get("group"), labels, title, priority_config=priority_config)
 
         issues.append({
             "id": issue_id,
@@ -224,11 +261,11 @@ def normalize_snapshot(data):
     }
 
 
-def load_backlog_fixture(path):
+def load_backlog_fixture(path, priority_config=None):
     """Load and normalize a backlog JSON fixture from disk without mutating anything."""
     raw = Path(path).read_text(encoding="utf-8")
     data = json.loads(raw)
-    return normalize_snapshot(data)
+    return normalize_snapshot(data, priority_config=priority_config)
 
 
 def _phase_matches(candidate, configured_phase):
@@ -315,9 +352,10 @@ def _detect_cycles(issues_by_id):
     return cycles
 
 
-def analyze_backlog(snapshot, phase_order=None):
+def analyze_backlog(snapshot, phase_order=None, priority_config=None):
     """Analyze backlog graph, detect hazards, compute DAG metrics, and rank ready work."""
-    norm = normalize_snapshot(snapshot)
+    prio_spec = _resolve_priority_spec(priority_config)
+    norm = normalize_snapshot(snapshot, priority_config=priority_config)
     if phase_order is not None:
         effective_order = list(phase_order)
         using_default_order = False
@@ -335,6 +373,8 @@ def analyze_backlog(snapshot, phase_order=None):
             "complete": False,
             "incomplete_reasons": norm["incomplete_reasons"] or ["Snapshot marked incomplete."],
             "phase_order": effective_order,
+            "priority_order": list(prio_spec["order"]),
+            "wave_priority": prio_spec["wave_priority"],
             "cycles": [],
             "unknown_blockers": [],
             "ready": [],
@@ -346,7 +386,7 @@ def analyze_backlog(snapshot, phase_order=None):
         p_rank, p_label = resolve_phase_rank(issue, effective_order, using_default_order)
         issue["phase_rank"] = p_rank
         issue["phase_label"] = p_label
-        issue["priority_rank"] = PRIORITY_RANKS.get(issue["priority"], UNKNOWN_PRIORITY_RANK)
+        issue["priority_rank"] = prio_spec["ranks"].get(issue["priority"], prio_spec["unknown_rank"])
 
     cycles = _detect_cycles(issues_by_id)
     if cycles:
@@ -356,6 +396,8 @@ def analyze_backlog(snapshot, phase_order=None):
             "complete": True,
             "incomplete_reasons": [],
             "phase_order": effective_order,
+            "priority_order": list(prio_spec["order"]),
+            "wave_priority": prio_spec["wave_priority"],
             "cycles": cycles,
             "unknown_blockers": [],
             "ready": [],
@@ -493,6 +535,8 @@ def analyze_backlog(snapshot, phase_order=None):
         "complete": True,
         "incomplete_reasons": [],
         "phase_order": effective_order,
+        "priority_order": list(prio_spec["order"]),
+        "wave_priority": prio_spec["wave_priority"],
         "cycles": [],
         "unknown_blockers": unknown_blockers,
         "ready": ready,
@@ -635,8 +679,8 @@ def select_named(analysis, issue_id):
     }
 
 
-def select_wave(analysis):
-    """Select an explicit wave of 2-4 ready, related, non-checkpoint P2 items."""
+def select_wave(analysis, wave_priority=None):
+    """Select an explicit wave of 2-4 ready, related, non-checkpoint wave-priority items."""
     if analysis["status"] != "OK":
         return {
             "status": analysis["status"],
@@ -645,9 +689,18 @@ def select_wave(analysis):
             "reason": "; ".join(analysis["incomplete_reasons"]) if analysis["incomplete_reasons"] else "Graph contains cycles.",
             "next_action": "Resolve incomplete backlog data or dependency cycles first.",
         }
+    target_priority = wave_priority if wave_priority is not None else analysis.get("wave_priority", DEFAULT_WAVE_PRIORITY)
+    if not target_priority:
+        return {
+            "status": "WAVE_INELIGIBLE",
+            "delivery_mode": "wave",
+            "selected": [],
+            "reason": "Wave delivery is disabled by workflow priority configuration (wave_priority is null).",
+            "next_action": "Use single-issue delivery (`next` without `--wave`).",
+        }
     eligible_p2 = [
         item for item in analysis["ready"]
-        if item["priority"] == "P2" and not item["is_checkpoint"] and item["group"] is not None
+        if item["priority"] == target_priority and not item["is_checkpoint"] and item["group"] is not None
     ]
     groups = {}
     for item in eligible_p2:
@@ -660,7 +713,7 @@ def select_wave(analysis):
             "status": "WAVE_INELIGIBLE",
             "delivery_mode": "wave",
             "selected": [],
-            "reason": "No group of 2-4 ready, related, non-checkpoint P2 issues is available.",
+            "reason": f"No group of 2-4 ready, related, non-checkpoint {target_priority} issues is available.",
             "next_action": "Use single-issue delivery (`next` without `--wave`).",
         }
     viable.sort(
@@ -752,11 +805,50 @@ query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
 """
 
 
-def detect_github_repo(repo_root=None):
-    """Detect owner/repo from git remote origin URL."""
+def parse_github_remote_url(url, allowed_hosts=None):
+    """Parse HTTPS, SSH URL, or SCP-style GitHub/GHES remote URL into {'host', 'repo'}."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("Remote URL must be a non-empty string.")
+    raw = url.strip()
+    hosts = {validate_hostname(h, "allowed host") for h in (allowed_hosts or DEFAULT_GITHUB_HOSTS)}
+
+    host = None
+    path_part = None
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("https", "http", "ssh"):
+            raise ValueError(f"Unsupported origin remote URL scheme for GitHub detection: {raw}")
+        if not parsed.hostname:
+            raise ValueError(f"Unsupported origin remote URL for GitHub detection: {raw}")
+        host = parsed.hostname.lower()
+        path_part = parsed.path.lstrip("/")
+    else:
+        match = _SCP_REMOTE_RE.match(raw)
+        if not match:
+            raise ValueError(f"Unsupported origin remote URL for GitHub detection: {raw}")
+        host = match.group(1).lower()
+        path_part = match.group(2).lstrip("/")
+
+    if host not in hosts:
+        raise ValueError(
+            f"Unsupported origin remote host {host!r} (allowed: {', '.join(sorted(hosts))}). "
+            "Configure github.hosts or pass --host to allow a GitHub Enterprise Server domain."
+        )
+
+    cleaned_path = path_part.rstrip("/")
+    if cleaned_path.endswith(".git"):
+        cleaned_path = cleaned_path[:-4]
+    parts = [p for p in cleaned_path.split("/") if p]
+    if len(parts) != 2 or any(p in (".", "..") or not _REPO_SEGMENT_RE.match(p) for p in parts):
+        raise ValueError(f"Unsupported origin remote URL for GitHub detection: {raw}")
+    return {"host": host, "repo": f"{parts[0]}/{parts[1]}"}
+
+
+def detect_github_remote(repo_root=None, allowed_hosts=None, remote="origin"):
+    """Detect {'host', 'repo'} from a git remote URL constrained to allowed GitHub/GHES hosts."""
     cwd = str(repo_root) if repo_root else None
     result = subprocess.run(
-        ["git", "remote", "get-url", "origin"],
+        ["git", "remote", "get-url", remote],
         cwd=cwd,
         capture_output=True,
         encoding="utf-8",
@@ -765,15 +857,29 @@ def detect_github_repo(repo_root=None):
     )
     if result.returncode != 0:
         raise ValueError("Could not detect git origin remote; pass --repo OWNER/REPO explicitly.")
-    url = result.stdout.strip()
-    match = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
-    if not match:
-        raise ValueError(f"Unsupported origin remote URL for GitHub detection: {url}")
-    return match.group(1)
+    return parse_github_remote_url(result.stdout.strip(), allowed_hosts=allowed_hosts)
 
 
-def _default_gh_graphql_runner(query, variables):
-    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+def detect_github_repo(repo_root=None, allowed_hosts=None, remote="origin"):
+    """Detect owner/repo from git remote URL for configured GitHub/GHES hosts."""
+    return detect_github_remote(repo_root=repo_root, allowed_hosts=allowed_hosts, remote=remote)["repo"]
+
+
+def _gh_api_host_args(host):
+    if host and validate_hostname(host, "host") != "github.com":
+        return ["--hostname", validate_hostname(host, "host")]
+    return []
+
+
+def _gh_subprocess_env(host):
+    env = dict(os.environ)
+    if host and validate_hostname(host, "host") != "github.com":
+        env["GH_HOST"] = validate_hostname(host, "host")
+    return env
+
+
+def _default_gh_graphql_runner(query, variables, host=None):
+    cmd = ["gh", "api", "graphql", *_gh_api_host_args(host), "-f", f"query={query}"]
     for key, val in variables.items():
         if val is None:
             continue
@@ -781,20 +887,46 @@ def _default_gh_graphql_runner(query, variables):
             cmd.extend(["-F", f"{key}={val}"])
         else:
             cmd.extend(["-f", f"{key}={val}"])
-    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        env=_gh_subprocess_env(host),
+    )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"gh exited with {proc.returncode}")
     return json.loads(proc.stdout)
 
 
-def fetch_github_backlog(repo=None, phase_order=None, runner=None, max_pages=50):
-    """Read-only paginated GitHub GraphQL backlog reader."""
+def fetch_github_backlog(
+    repo=None,
+    phase_order=None,
+    runner=None,
+    max_pages=50,
+    host=None,
+    allowed_hosts=None,
+    repo_root=None,
+    priority_config=None,
+):
+    """Read-only paginated GitHub/GHES GraphQL backlog reader."""
+    effective_host = validate_hostname(host, "host") if host else None
     if repo is None:
-        repo = detect_github_repo()
+        effective_hosts = list(allowed_hosts or DEFAULT_GITHUB_HOSTS)
+        if effective_host and effective_host not in effective_hosts:
+            effective_hosts.append(effective_host)
+        remote_info = detect_github_remote(repo_root=repo_root, allowed_hosts=effective_hosts)
+        repo = remote_info["repo"]
+        if effective_host is None:
+            effective_host = remote_info["host"]
     if "/" not in repo:
         raise ValueError(f"Expected OWNER/REPO format, got: {repo}")
     owner, name = repo.split("/", 1)
-    call_graphql = runner or _default_gh_graphql_runner
+    if runner is not None:
+        call_graphql = runner
+    else:
+        call_graphql = lambda q, v: _default_gh_graphql_runner(q, v, host=effective_host)
 
     incomplete_reasons = []
     raw_issues = []
@@ -942,4 +1074,4 @@ def fetch_github_backlog(repo=None, phase_order=None, runner=None, max_pages=50)
     }
     if phase_order is not None:
         snapshot["phase_order"] = list(phase_order)
-    return normalize_snapshot(snapshot)
+    return normalize_snapshot(snapshot, priority_config=priority_config)

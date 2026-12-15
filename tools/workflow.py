@@ -14,6 +14,7 @@ from tools.review_gate import (
     validate_delivery_verification,
 )
 from tools.review_packet import FORBIDDEN_VERDICT_KEYS
+from tools.workflow_config import is_protected_branch
 
 STAGES = (
     "select",
@@ -109,6 +110,7 @@ def _persistable_packet_evidence(packet):
         "version",
         "kind",
         "issue_ids",
+        "work_refs",
         "base_ref",
         "base_sha",
         "head_sha",
@@ -175,6 +177,7 @@ def init_run(
     designer_context=None,
     author_id=None,
     author_context=None,
+    protected_patterns=None,
 ):
     """Create a new nine-stage ticket-flow run state at 'init'."""
     if mode not in MODES:
@@ -190,6 +193,14 @@ def init_run(
     if delivery_mode == "wave" and not (2 <= len(issues) <= 4):
         raise ValueError("wave delivery_mode requires 2-4 issues")
 
+    norm_patterns = None
+    if protected_patterns is not None:
+        if not isinstance(protected_patterns, (list, tuple)) or not protected_patterns or not all(
+            _is_nonempty_str(p) for p in protected_patterns
+        ):
+            raise ValueError("protected_patterns must be a non-empty list of non-empty strings.")
+        norm_patterns = [p.strip() for p in protected_patterns]
+
     identities = {
         "designer_id": _norm_opt_identity(designer_id, "designer_id"),
         "designer_context": _norm_opt_identity(designer_context, "designer_context"),
@@ -197,7 +208,7 @@ def init_run(
         "author_context": _norm_opt_identity(author_context, "author_context"),
     }
 
-    return {
+    state = {
         "version": 1,
         "run_id": run_id or str(uuid.uuid4()),
         "mode": mode,
@@ -213,6 +224,9 @@ def init_run(
         "stages": {},
         "history": [],
     }
+    if norm_patterns is not None:
+        state["protected_patterns"] = norm_patterns
+    return state
 
 
 def _active_candidate_digest(state):
@@ -777,8 +791,11 @@ def advance_stage(state, target_stage, evidence=None):
         if not ev.get("eligibility_rechecked"):
             raise ValueError("Stage 4 (implement) requires eligibility_rechecked=True before claiming.")
         branch = ev.get("branch")
-        if not _is_nonempty_str(branch) or branch.strip() in PROTECTED_BRANCHES:
-            raise ValueError("Stage 4 (implement) requires an isolated non-default branch.")
+        eff_patterns = ev.get("protected_patterns") if ev.get("protected_patterns") is not None else state.get("protected_patterns")
+        if eff_patterns is None:
+            eff_patterns = tuple(PROTECTED_BRANCHES)
+        if not _is_nonempty_str(branch) or is_protected_branch(branch, eff_patterns):
+            raise ValueError("Stage 4 (implement) requires an isolated non-default, non-protected branch.")
         ext_owner = ev.get("existing_claim_owner")
         if ext_owner and ext_owner != state["run_id"]:
             raise ValueError(f"Issue already claimed by another owner: {ext_owner}")
@@ -1344,6 +1361,12 @@ def validate_run_state(state):
     if "implement" in stages:
         if "design_review" not in stages or not review_approved.get("design_review"):
             errors.append("implement stage present without valid approved design_review")
+        impl_stage = stages.get("implement")
+        if isinstance(impl_stage, dict):
+            impl_branch = impl_stage.get("branch")
+            eff_patterns = state.get("protected_patterns") or tuple(PROTECTED_BRANCHES)
+            if not _is_nonempty_str(impl_branch) or is_protected_branch(impl_branch, eff_patterns):
+                errors.append("implement stage branch must not be empty or match protected_patterns")
 
     if "fix_reverify" in stages or "re_review" in stages:
         if "impl_review" not in stages:

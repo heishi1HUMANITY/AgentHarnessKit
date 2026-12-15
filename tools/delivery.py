@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 from tools.board import sync_board_status
 from tools.review_gate import (
@@ -13,6 +15,62 @@ from tools.review_gate import (
     validate_delivery_review_binding,
     validate_delivery_verification,
 )
+from tools.workflow_config import (
+    DEFAULT_BRANCH_PREFIX,
+    is_protected_branch,
+    validate_branch_prefix,
+    validate_hostname,
+)
+
+_FORBIDDEN_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CI_FAIL_STATES = frozenset({"FAIL", "FAILURE", "ERROR", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"})
+_CI_CANCEL_STATES = frozenset({"CANCELLED", "CANCELED"})
+_CI_TIMEOUT_STATES = frozenset({"TIMED_OUT", "TIMEOUT"})
+_CI_PASS_STATES = frozenset({"PASS", "SUCCESS", "NEUTRAL", "SKIPPED"})
+_CI_PENDING_STATES = frozenset({"PENDING", "IN_PROGRESS", "QUEUED", "WAITING", "REQUESTED", "EXPECTED"})
+
+
+def validate_pr_body_text(body):
+    """Validate that a PR body is non-empty and free of forbidden ASCII control characters."""
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError("PR body must be a non-empty string.")
+    bad = sorted({ord(ch) for ch in _FORBIDDEN_CONTROL_CHAR_RE.findall(body)})
+    if bad:
+        codes = ", ".join(f"0x{c:02x}" for c in bad)
+        raise ValueError(
+            f"PR body contains forbidden ASCII control character(s): {codes}. "
+            "Pass body text via --body-file or --body-stdin instead of inline shell strings."
+        )
+    return body
+
+
+def normalize_ci_check_status(raw_status, raw_conclusion=None):
+    """Normalize a GitHub CheckRun/StatusContext or fixture status into canonical CI state."""
+    conclusion = str(raw_conclusion or "").strip().upper()
+    status = str(raw_status or "").strip().upper()
+    if conclusion:
+        if conclusion in _CI_FAIL_STATES:
+            return "FAIL"
+        if conclusion in _CI_CANCEL_STATES:
+            return "CANCELLED"
+        if conclusion in _CI_TIMEOUT_STATES:
+            return "TIMED_OUT"
+        if conclusion in _CI_PASS_STATES:
+            return "PASS"
+        if conclusion in _CI_PENDING_STATES:
+            return "PENDING"
+        return conclusion
+    if status in _CI_FAIL_STATES:
+        return "FAIL"
+    if status in _CI_CANCEL_STATES:
+        return "CANCELLED"
+    if status in _CI_TIMEOUT_STATES:
+        return "TIMED_OUT"
+    if status in _CI_PASS_STATES:
+        return "PASS"
+    if status in _CI_PENDING_STATES or status == "COMPLETED":
+        return "PENDING"
+    return status or "PENDING"
 
 
 class HeadShaMismatchError(ValueError):
@@ -81,16 +139,32 @@ def check_git_preflight(repo_root, base_ref="main", remote="origin"):
     }
 
 
-def create_scoped_branch(repo_root, issue_ids, slug, design_approved=False, base_ref="main"):
+def create_scoped_branch(
+    repo_root,
+    issue_ids,
+    slug,
+    design_approved=False,
+    base_ref="main",
+    branch_prefix=None,
+    protected_patterns=None,
+):
     """Create or switch to a scoped issue branch only after design approval."""
     if design_approved is not True:
         raise ValueError("Cannot create implementation branch before design review approval.")
     if not issue_ids:
         raise ValueError("At least one issue ID is required.")
+    if not _is_nonempty_str(slug):
+        raise ValueError("slug must be a non-empty string.")
+    eff_prefix = validate_branch_prefix(branch_prefix) if branch_prefix is not None else DEFAULT_BRANCH_PREFIX
     clean_slug = re.sub(r"[^a-z0-9-]+", "-", slug.lower()).strip("-") or "work"
-    prefix = "-".join(str(i) for i in issue_ids)
-    branch_name = f"feat/issue-{prefix}-{clean_slug}"
+    issue_part = "-".join(str(i) for i in issue_ids)
+    branch_name = f"{eff_prefix}{issue_part}-{clean_slug}"
+    if branch_name == base_ref or is_protected_branch(branch_name, protected_patterns):
+        raise ValueError(f"Refusing to create protected or base branch: {branch_name!r}")
     root = Path(repo_root).resolve(strict=True)
+    ref_check = _git(root, "check-ref-format", "--branch", branch_name, check=False)
+    if ref_check.returncode != 0:
+        raise ValueError(f"Invalid git branch name: {branch_name!r}")
     exists = _git(root, "rev-parse", "--verify", f"refs/heads/{branch_name}", check=False)
     if exists.returncode == 0:
         _git(root, "checkout", branch_name)
@@ -147,6 +221,7 @@ def render_pr_body(issue_ids, acceptance_evidence, check_results, review_disposi
 
 def prepare_or_open_pr(tracker_adapter, branch, base_ref, head_sha, title, body, apply=False):
     """Prepare PR payload or reuse/open a PR without duplicating."""
+    validate_pr_body_text(body)
     payload = {
         "branch": branch,
         "base_ref": base_ref,
@@ -183,8 +258,21 @@ def prepare_or_open_pr(tracker_adapter, branch, base_ref, head_sha, title, body,
     }
 
 
-def wait_for_required_ci(ci_reader, pr_number, expected_head_sha, required_checks=None, max_polls=5):
+def wait_for_required_ci(
+    ci_reader,
+    pr_number,
+    expected_head_sha,
+    required_checks=None,
+    max_polls=5,
+    poll_interval=0.0,
+    sleeper=None,
+):
     """Poll required CI checks on expected_head_sha, handling delayed registration and failures."""
+    if type(max_polls) is not int or max_polls < 1:
+        raise ValueError("max_polls must be a positive integer.")
+    if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)) or poll_interval < 0:
+        raise ValueError("poll_interval must be a non-negative number.")
+    sleep_fn = sleeper or time.sleep
     req = set(required_checks or [])
     last_snapshot = None
     for attempt in range(1, max_polls + 1):
@@ -199,11 +287,18 @@ def wait_for_required_ci(ci_reader, pr_number, expected_head_sha, required_check
             }
         checks = snap.get("checks") or []
         if not checks:
+            if attempt < max_polls and poll_interval > 0:
+                sleep_fn(poll_interval)
             continue
-        by_name = {c["name"]: c["status"].upper() for c in checks}
+        by_name = {
+            c["name"]: normalize_ci_check_status(c.get("status"), c.get("conclusion"))
+            for c in checks
+        }
         if req and not req.issubset(by_name.keys()):
             missing = sorted(req - set(by_name.keys()))
             if attempt < max_polls:
+                if poll_interval > 0:
+                    sleep_fn(poll_interval)
                 continue
             return {
                 "status": "MISSING_REQUIRED_CHECKS",
@@ -212,19 +307,21 @@ def wait_for_required_ci(ci_reader, pr_number, expected_head_sha, required_check
                 "next_stage": "fix_reverify",
             }
         relevant = [by_name[name] for name in (req or by_name.keys())]
-        if any(s in ("CANCELLED", "CANCELED") for s in relevant):
+        if any(s in _CI_CANCEL_STATES for s in relevant):
             return {"status": "CANCELLED", "head_sha": expected_head_sha, "next_stage": "fix_reverify"}
-        if any(s in ("TIMED_OUT", "TIMEOUT") for s in relevant):
+        if any(s in _CI_TIMEOUT_STATES for s in relevant):
             return {"status": "TIMED_OUT", "head_sha": expected_head_sha, "next_stage": "fix_reverify"}
-        if any(s in ("FAIL", "FAILURE", "ERROR") for s in relevant):
+        if any(s in _CI_FAIL_STATES for s in relevant):
             return {"status": "FAIL", "head_sha": expected_head_sha, "next_stage": "fix_reverify"}
-        if all(s in ("PASS", "SUCCESS", "NEUTRAL", "SKIPPED") for s in relevant):
+        if all(s in _CI_PASS_STATES for s in relevant):
             return {
                 "status": "PASS",
                 "head_sha": expected_head_sha,
                 "polls": attempt,
                 "passed_checks": sorted(req or by_name.keys()),
             }
+        if attempt < max_polls and poll_interval > 0:
+            sleep_fn(poll_interval)
 
     return {
         "status": "PENDING",
@@ -378,6 +475,11 @@ def execute_authorized_merge(
     }
 
 
+def _list_remote_tracking_refs(repo_root, remote):
+    raw = _git(repo_root, "for-each-ref", "--format=%(refname:short)", f"refs/remotes/{remote}", check=False).stdout
+    return {line.strip() for line in raw.splitlines() if line.strip()}
+
+
 def safe_post_merge_cleanup(
     repo_root,
     base_ref,
@@ -386,14 +488,17 @@ def safe_post_merge_cleanup(
     remote="origin",
     apply=False,
     merge_result=None,
+    protected_patterns=None,
 ):
-    """Safely ff-sync base_ref and delete only clean, merged, owned branches."""
+    """Safely fetch --prune, ff-sync base_ref, and delete only clean, merged, owned non-protected branches."""
     root = Path(repo_root).resolve(strict=True)
     deleted = []
     skipped = []
     if not apply:
         return {
             "base_synced": False,
+            "remote_pruned": False,
+            "pruned_remote_refs": [],
             "deleted_branches": deleted,
             "skipped": [{"target": branch, "reason": "preview_only"}],
         }
@@ -408,6 +513,8 @@ def safe_post_merge_cleanup(
         if not merge_ok:
             return {
                 "base_synced": False,
+                "remote_pruned": False,
+                "pruned_remote_refs": [],
                 "deleted_branches": deleted,
                 "skipped": [{"target": branch, "reason": "merge_not_confirmed"}],
             }
@@ -416,28 +523,65 @@ def safe_post_merge_cleanup(
     if dirty:
         return {
             "base_synced": False,
+            "remote_pruned": False,
+            "pruned_remote_refs": [],
             "deleted_branches": deleted,
             "skipped": [{"target": branch, "reason": "dirty_checkout"}],
         }
 
     _git(root, "checkout", base_ref)
     has_remote = _git(root, "remote", "get-url", remote, check=False).returncode == 0
+    remote_pruned = False
+    pruned_remote_refs = []
     if has_remote:
+        before_refs = _list_remote_tracking_refs(root, remote)
+        _git(root, "fetch", "--prune", remote)
+        after_refs = _list_remote_tracking_refs(root, remote)
+        remote_pruned = True
+        pruned_remote_refs = sorted(before_refs - after_refs)
         _git(root, "pull", "--ff-only", remote, base_ref)
     base_synced = True
 
+    if branch == base_ref or is_protected_branch(branch, protected_patterns):
+        skipped.append({"target": branch, "reason": "protected_branch"})
+        return {
+            "base_synced": base_synced,
+            "remote_pruned": remote_pruned,
+            "pruned_remote_refs": pruned_remote_refs,
+            "deleted_branches": deleted,
+            "skipped": skipped,
+        }
+
     if branch not in set(owned_branches):
         skipped.append({"target": branch, "reason": "unowned_branch"})
-        return {"base_synced": base_synced, "deleted_branches": deleted, "skipped": skipped}
+        return {
+            "base_synced": base_synced,
+            "remote_pruned": remote_pruned,
+            "pruned_remote_refs": pruned_remote_refs,
+            "deleted_branches": deleted,
+            "skipped": skipped,
+        }
 
     merged = _git(root, "merge-base", "--is-ancestor", branch, base_ref, check=False).returncode == 0
     if not merged:
         skipped.append({"target": branch, "reason": "not_merged"})
-        return {"base_synced": base_synced, "deleted_branches": deleted, "skipped": skipped}
+        return {
+            "base_synced": base_synced,
+            "remote_pruned": remote_pruned,
+            "pruned_remote_refs": pruned_remote_refs,
+            "deleted_branches": deleted,
+            "skipped": skipped,
+        }
 
     _git(root, "branch", "-d", branch)
     deleted.append(branch)
-    return {"base_synced": base_synced, "deleted_branches": deleted, "skipped": skipped}
+    return {
+        "base_synced": base_synced,
+        "remote_pruned": remote_pruned,
+        "pruned_remote_refs": pruned_remote_refs,
+        "deleted_branches": deleted,
+        "skipped": skipped,
+    }
 
 
 class FakeDeliveryAdapter:
@@ -520,20 +664,40 @@ class FakeDeliveryAdapter:
 
 
 class GitHubDeliveryAdapter:
-    """Live GitHub CLI adapter for PR creation, CI inspection, merge, and closure checks."""
+    """Live GitHub/GHES CLI adapter for PR creation, CI inspection, merge, and closure checks."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, host=None):
         self.repo = repo
+        self.host = validate_hostname(host, "host") if host else None
 
-    def _gh(self, args):
-        proc = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+    def _repo_arg(self):
+        if self.host and self.host != "github.com" and self.repo.count("/") == 1:
+            return f"{self.host}/{self.repo}"
+        return self.repo
+
+    def _gh_env(self):
+        env = dict(os.environ)
+        if self.host and self.host != "github.com":
+            env["GH_HOST"] = self.host
+        return env
+
+    def _gh(self, args, input_text=None):
+        proc = subprocess.run(
+            ["gh", *args],
+            input=input_text,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            env=self._gh_env(),
+        )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"gh failed: {args}")
         return proc.stdout
 
     def find_open_pr(self, branch):
         raw = self._gh([
-            "pr", "list", "--repo", self.repo, "--head", branch, "--state", "open",
+            "pr", "list", "--repo", self._repo_arg(), "--head", branch, "--state", "open",
             "--json", "number,url,headRefOid,state",
         ])
         items = json.loads(raw)
@@ -543,12 +707,34 @@ class GitHubDeliveryAdapter:
         return {"number": pr["number"], "url": pr["url"], "head_sha": pr["headRefOid"], "state": pr["state"]}
 
     def create_pr(self, branch, base_ref, head_sha, title, body):
-        url = self._gh([
-            "pr", "create", "--repo", self.repo, "--base", base_ref, "--head", branch,
-            "--title", title, "--body", body,
-        ]).strip()
-        pr = json.loads(self._gh(["pr", "view", url, "--repo", self.repo, "--json", "number,url,headRefOid"]))
+        validate_pr_body_text(body)
+        url = self._gh(
+            [
+                "pr", "create", "--repo", self._repo_arg(), "--base", base_ref, "--head", branch,
+                "--title", title, "--body-file", "-",
+            ],
+            input_text=body,
+        ).strip()
+        pr = json.loads(self._gh(["pr", "view", url, "--repo", self._repo_arg(), "--json", "number,url,headRefOid"]))
         return {"number": pr["number"], "url": pr["url"], "head_sha": pr["headRefOid"]}
+
+    def read_ci_status(self, pr_number, _attempt=1):
+        raw = json.loads(
+            self._gh(["pr", "view", str(pr_number), "--repo", self._repo_arg(), "--json", "headRefOid,statusCheckRollup"])
+        )
+        checks = []
+        for entry in raw.get("statusCheckRollup") or []:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name") or entry.get("context")
+            if not _is_nonempty_str(name):
+                continue
+            if "conclusion" in entry or "status" in entry:
+                status = normalize_ci_check_status(entry.get("status"), entry.get("conclusion"))
+            else:
+                status = normalize_ci_check_status(entry.get("state"))
+            checks.append({"name": name.strip(), "status": status})
+        return {"head_sha": raw.get("headRefOid"), "checks": checks}
 
     def merge_pr(self, pr_number, expected_head_sha):
         if not _is_nonempty_str(expected_head_sha):
@@ -563,7 +749,7 @@ class GitHubDeliveryAdapter:
             )
         try:
             self._gh([
-                "pr", "merge", str(pr_number), "--repo", self.repo, "--merge",
+                "pr", "merge", str(pr_number), "--repo", self._repo_arg(), "--merge",
                 "--match-head-commit", expected_head_sha, "--delete-branch",
             ])
         except RuntimeError as exc:
@@ -586,7 +772,7 @@ class GitHubDeliveryAdapter:
 
     def get_pr(self, pr_number):
         raw = json.loads(
-            self._gh(["pr", "view", str(pr_number), "--repo", self.repo, "--json", "number,state,url,headRefOid"])
+            self._gh(["pr", "view", str(pr_number), "--repo", self._repo_arg(), "--json", "number,state,url,headRefOid"])
         )
         return {
             "number": raw.get("number"),
@@ -596,4 +782,6 @@ class GitHubDeliveryAdapter:
         }
 
     def get_issue(self, issue_id):
-        return json.loads(self._gh(["issue", "view", str(issue_id), "--repo", self.repo, "--json", "number,state"]))
+        return json.loads(
+            self._gh(["issue", "view", str(issue_id), "--repo", self._repo_arg(), "--json", "number,state"])
+        )

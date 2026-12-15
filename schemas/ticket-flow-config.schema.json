@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHarnessKit declarative ticket-flow configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": {"const": 1},
+    "github": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1, "pattern": "\\S"}
+        },
+        "host": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"}
+      }
+    },
+    "milestones": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {"type": "boolean"}
+      }
+    },
+    "phase_order": {
+      "type": ["array", "null"],
+      "minItems": 1,
+      "items": {"type": "string", "minLength": 1, "pattern": "\\S"}
+    },
+    "priorities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "order": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1, "pattern": "\\S"}
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1, "pattern": "\\S"}
+          }
+        },
+        "wave_priority": {"type": ["string", "null"], "minLength": 1, "pattern": "\\S"}
+      }
+    },
+    "branches": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {"type": "string", "minLength": 1, "pattern": "\\S"},
+        "protected_patterns": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1, "pattern": "\\S"}
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": ["array", "null"],
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "affected_command": {
+          "type": ["array", "null"],
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "require_executed_tests": {"type": "boolean"},
+        "skip_policy": {"type": "string", "enum": ["forbid", "allow_partial"]}
+      }
+    }
+  }
+}

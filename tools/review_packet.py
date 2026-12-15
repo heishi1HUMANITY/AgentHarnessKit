@@ -385,22 +385,49 @@ def _sanitize_checks(checks, redactions, gaps):
     return json.loads(redacted_text)
 
 
+def _normalize_issue_ids(issue_ids):
+    if issue_ids is None:
+        return []
+    if not isinstance(issue_ids, (list, tuple, set)):
+        raise ValueError("issue_ids must be a sequence of positive integers.")
+    normalized = set()
+    for item in issue_ids:
+        if type(item) is not int or item < 1:
+            raise ValueError(f"issue_ids entries must be positive integers, got: {item!r}")
+        normalized.add(item)
+    return sorted(normalized)
+
+
+def _normalize_work_refs(work_refs):
+    if work_refs is None:
+        return []
+    if isinstance(work_refs, (str, bytes)) or not isinstance(work_refs, (list, tuple, set)):
+        raise ValueError("work_refs must be a sequence of non-empty strings.")
+    normalized = set()
+    for item in work_refs:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"work_refs entries must be non-empty strings, got: {item!r}")
+        normalized.add(item.strip())
+    return sorted(normalized)
+
+
 def generate_review_packet(
     repo_root,
-    issue_ids,
-    acceptance_criteria,
+    issue_ids=None,
+    acceptance_criteria=None,
     kind="implementation",
     base_ref="main",
     plan_text=None,
     checks=None,
     gaps=None,
     extra_inputs=None,
+    work_refs=None,
 ):
     """Generate a deterministic, local, read-only review packet."""
     if kind not in ("design", "implementation", "re-review"):
         raise ValueError(f"Unsupported review packet kind: {kind}")
-    if not issue_ids:
-        raise ValueError("At least one issue ID is required")
+    norm_issue_ids = _normalize_issue_ids(issue_ids)
+    norm_work_refs = _normalize_work_refs(work_refs)
     if not acceptance_criteria:
         raise ValueError("At least one acceptance criterion is required")
     if extra_inputs is not None:
@@ -442,7 +469,7 @@ def generate_review_packet(
     packet = {
         "version": 1,
         "kind": kind,
-        "issue_ids": sorted({int(i) for i in issue_ids}),
+        "issue_ids": norm_issue_ids,
         "acceptance_criteria": list(acceptance_criteria),
         "base_ref": snap["base_ref"],
         "base_sha": snap["base_sha"],
@@ -462,14 +489,18 @@ def generate_review_packet(
         "candidate_digest": candidate_digest,
         "checks_digest": checks_digest,
     }
-    packet["packet_digest"] = _canonical_digest({
+    digest_payload = {
         "kind": packet["kind"],
         "issue_ids": packet["issue_ids"],
         "acceptance_criteria": packet["acceptance_criteria"],
         "base_sha": packet["base_sha"],
         "candidate_digest": packet["candidate_digest"],
         "checks_digest": packet["checks_digest"],
-    })
+    }
+    if norm_work_refs:
+        packet["work_refs"] = norm_work_refs
+        digest_payload["work_refs"] = norm_work_refs
+    packet["packet_digest"] = _canonical_digest(digest_payload)
     return packet
 
 
@@ -537,14 +568,17 @@ def verify_packet_freshness(packet, repo_root, base_ref=None, plan_text=None, ch
     if live_checks_digest != packet.get("checks_digest"):
         reasons.append("checks changed")
 
-    actual_packet_digest = _canonical_digest({
+    digest_payload = {
         "kind": kind,
         "issue_ids": packet.get("issue_ids", []),
         "acceptance_criteria": packet.get("acceptance_criteria", []),
         "base_sha": snap["base_sha"],
         "candidate_digest": live_candidate,
         "checks_digest": live_checks_digest,
-    })
+    }
+    if "work_refs" in packet:
+        digest_payload["work_refs"] = packet["work_refs"]
+    actual_packet_digest = _canonical_digest(digest_payload)
     if actual_packet_digest != packet.get("packet_digest") and "packet_digest mismatch" not in reasons:
         reasons.append("packet_digest mismatch")
 

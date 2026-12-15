@@ -19,6 +19,10 @@ from tools.review_packet import (
     is_ancestor_commit,
     verify_packet_freshness,
 )
+from tools.workflow_config import resolve_verification_argv, validate_workflow_config
+
+_UNSET = object()
+_HARNESS_VERIFY_RELPATH = Path(".agent-harness") / "verify.py"
 
 REVIEW_KINDS = ("design", "implementation", "re-review")
 DELIVERY_REVIEW_KINDS = ("implementation", "re-review")
@@ -1567,25 +1571,188 @@ def verify_read_only_checkout(before, after):
     return before == after
 
 
+def _resolve_harness_verify_path(root):
+    cand = root / _HARNESS_VERIFY_RELPATH
+    if not os.path.lexists(cand):
+        return None
+    resolved = cand.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Auto-detected verification gate symlink escapes repo_root: {cand}")
+    if not resolved.is_file():
+        raise ValueError(f"Verification gate path is not a regular file: {cand}")
+    return resolved
+
+
+def _try_parse_harness_receipt(stdout):
+    if not stdout or not stdout.strip():
+        return None
+    try:
+        data = json.loads(stdout)
+    except (ValueError, TypeError):
+        return None
+    if (
+        isinstance(data, dict)
+        and "version" in data
+        and isinstance(data.get("status"), str)
+        and "results" in data
+    ):
+        return data
+    return None
+
+
+def _evaluate_harness_verify_receipt(exit_code, stdout, require_executed_tests=True, skip_policy="forbid"):
+    """Evaluate a .agent-harness/verify.py JSON receipt fail-closed."""
+    receipt = _try_parse_harness_receipt(stdout)
+    base_empty = {
+        "reporter": "harness_verify",
+        "partial_skips": False,
+        "tests_discovered": None,
+        "tests_executed": None,
+        "tests_skipped": None,
+        "tests_failed": None,
+        "tests_errored": None,
+    }
+    if receipt is None:
+        return {
+            **base_empty,
+            "status": "FAIL",
+            "reason": "unknown_test_output" if exit_code == 0 else "nonzero_exit",
+        }
+
+    rec_status = receipt.get("status")
+    results = receipt.get("results")
+    if rec_status == "NOT_RUN":
+        reason = "gate_not_run"
+        if isinstance(results, list):
+            for entry in results:
+                if isinstance(entry, dict) and entry.get("reason") == "missing_tool":
+                    reason = "missing_tool"
+                    break
+        return {**base_empty, "status": "NOT_RUN", "reason": reason}
+
+    if not isinstance(results, list) or not results:
+        return {
+            **base_empty,
+            "status": "FAIL",
+            "reason": "empty_gate_results" if exit_code == 0 else "nonzero_exit",
+        }
+
+    missing_mandatory = receipt.get("missing_mandatory_ids")
+    has_missing_mandatory = bool(missing_mandatory) if isinstance(missing_mandatory, list) else (missing_mandatory is not None)
+    scope_mismatch = receipt.get("scope_mismatch") is True
+
+    total_disc = 0
+    total_exec = 0
+    total_skip = 0
+    total_fail = 0
+    total_err = 0
+    any_counted = False
+    first_fail_reason = None
+    all_entries_pass = True
+    any_not_run = False
+
+    for entry in results:
+        if not isinstance(entry, dict):
+            return {**base_empty, "status": "FAIL", "reason": "invalid_gate_receipt"}
+        st = entry.get("status")
+        if st != "PASS":
+            all_entries_pass = False
+            if st == "NOT_RUN":
+                any_not_run = True
+            if first_fail_reason is None and isinstance(entry.get("reason"), str) and entry["reason"].strip():
+                first_fail_reason = entry["reason"].strip()
+
+        present_counts = {}
+        for key in ("tests_discovered", "tests_executed", "tests_skipped", "tests_failed", "tests_errored"):
+            if key in entry and entry[key] is not None:
+                val = entry[key]
+                if type(val) is not int or val < 0:
+                    return {**base_empty, "status": "FAIL", "reason": "invalid_gate_receipt"}
+                present_counts[key] = val
+        if "tests_discovered" in present_counts and "tests_executed" in present_counts:
+            any_counted = True
+            total_disc += present_counts["tests_discovered"]
+            total_exec += present_counts["tests_executed"]
+            total_skip += present_counts.get("tests_skipped", 0)
+            total_fail += present_counts.get("tests_failed", 0)
+            total_err += present_counts.get("tests_errored", 0)
+
+    counts_block = (
+        {
+            "reporter": "harness_verify",
+            "partial_skips": total_exec > 0 and total_skip > 0,
+            "tests_discovered": total_disc,
+            "tests_executed": total_exec,
+            "tests_skipped": total_skip,
+            "tests_failed": total_fail,
+            "tests_errored": total_err,
+        }
+        if any_counted
+        else dict(base_empty)
+    )
+
+    if exit_code != 0 or rec_status != "PASS" or not all_entries_pass or has_missing_mandatory or scope_mismatch:
+        if first_fail_reason:
+            reason = first_fail_reason
+        elif has_missing_mandatory:
+            reason = "missing_mandatory_checks"
+        elif scope_mismatch:
+            reason = "scope_mismatch"
+        elif any_not_run:
+            reason = "partial_verification"
+        elif exit_code != 0:
+            reason = "nonzero_exit"
+        else:
+            reason = "gate_failed"
+        return {**counts_block, "status": "FAIL", "reason": reason}
+
+    if not require_executed_tests:
+        return {**counts_block, "status": "PASS", "reason": None}
+
+    if not any_counted:
+        return {**base_empty, "status": "FAIL", "reason": "unknown_test_output"}
+    if total_disc == 0:
+        return {**counts_block, "status": "FAIL", "reason": "zero_tests_discovered"}
+    if total_fail > 0 or total_err > 0:
+        return {**counts_block, "status": "FAIL", "reason": "test_failures"}
+    if total_exec == 0 and total_skip > 0:
+        return {**counts_block, "status": "FAIL", "reason": "all_tests_skipped"}
+    if total_exec == 0:
+        return {**counts_block, "status": "FAIL", "reason": "zero_tests_executed"}
+    if total_skip > 0 and skip_policy == "forbid":
+        return {**counts_block, "status": "FAIL", "reason": "skipped_tests_forbidden"}
+    return {**counts_block, "status": "PASS", "reason": None}
+
+
 def run_verification_loop(
     repo_root,
     mode="full",
     modules=None,
     base_ref="main",
     command=None,
-    require_executed_tests=True,
-    skip_policy="forbid",
+    require_executed_tests=_UNSET,
+    skip_policy=_UNSET,
+    workflow_config=None,
 ):
-    """Run affected-only, full, or explicit-command verification bound to the current candidate_digest."""
+    """Run affected-only, full, configured, or .agent-harness/verify.py verification bound to candidate_digest."""
     root = Path(repo_root).resolve(strict=True)
     if mode not in ("affected", "full"):
         raise ValueError(f"Unsupported verification mode: {mode}")
-    if skip_policy not in SKIP_POLICIES:
-        raise ValueError(f"Unsupported skip_policy: {skip_policy}")
-    if type(require_executed_tests) is not bool:
+
+    cfg = validate_workflow_config(workflow_config) if workflow_config is not None else None
+    cfg_verif = cfg["verification"] if cfg is not None else {}
+
+    eff_req = cfg_verif.get("require_executed_tests", True) if require_executed_tests is _UNSET else require_executed_tests
+    eff_sp = cfg_verif.get("skip_policy", "forbid") if skip_policy is _UNSET else skip_policy
+
+    if eff_sp not in SKIP_POLICIES:
+        raise ValueError(f"Unsupported skip_policy: {eff_sp}")
+    if type(eff_req) is not bool:
         raise ValueError("require_executed_tests must be a boolean.")
 
     mod_list = list(modules) if modules else []
+    is_harness_verify = False
+
     if command is not None:
         if mod_list:
             raise ValueError("command cannot be combined with modules.")
@@ -1595,16 +1762,37 @@ def run_verification_loop(
             or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in command)
         ):
             raise ValueError("command must be a non-empty sequence of non-empty strings.")
-        cmd = list(command)
-    else:
-        if not require_executed_tests:
-            raise ValueError("require_executed_tests=False (--build-only) requires an explicit non-test command.")
+        cmd = [sys.executable if arg == "{python}" else arg for arg in command]
+    elif mod_list:
+        if not eff_req:
+            raise ValueError("require_executed_tests=False (--build-only) requires an explicit, configured, or harness gate command.")
         if mode == "affected":
-            if not mod_list:
-                raise ValueError("affected mode requires at least one test module.")
             cmd = [sys.executable, "-m", "unittest", *mod_list, "-v"]
         else:
             cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+    elif mode == "affected":
+        aff_cmd = cfg_verif.get("affected_command")
+        if aff_cmd is not None:
+            cmd = resolve_verification_argv(aff_cmd)
+        else:
+            raise ValueError(
+                "affected mode requires at least one test module, --command, or verification.affected_command in config."
+            )
+    else:
+        full_cmd = cfg_verif.get("command")
+        if full_cmd is not None:
+            cmd = resolve_verification_argv(full_cmd)
+        else:
+            harness_verify = _resolve_harness_verify_path(root)
+            if harness_verify is not None:
+                cmd = [sys.executable, "-X", "utf8", str(harness_verify)]
+                is_harness_verify = True
+            else:
+                if not eff_req:
+                    raise ValueError(
+                        "require_executed_tests=False (--build-only) requires an explicit, configured, or harness gate command."
+                    )
+                cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1630,8 +1818,8 @@ def run_verification_loop(
             "tool": Path(cmd[0]).name,
             "exit_code": None,
             "command": cmd,
-            "require_executed_tests": require_executed_tests,
-            "skip_policy": skip_policy,
+            "require_executed_tests": eff_req,
+            "skip_policy": eff_sp,
             "reporter": None,
             "partial_skips": False,
             "tests_discovered": None,
@@ -1646,13 +1834,21 @@ def run_verification_loop(
             "candidate_digest": candidate_digest,
         }
 
-    combined = _combine_streams(proc.stdout, proc.stderr)
-    ev = evaluate_command_test_result(
-        proc.returncode,
-        combined,
-        skip_policy=skip_policy,
-        require_executed_tests=require_executed_tests,
-    )
+    if is_harness_verify or _try_parse_harness_receipt(proc.stdout) is not None:
+        ev = _evaluate_harness_verify_receipt(
+            proc.returncode,
+            proc.stdout,
+            require_executed_tests=eff_req,
+            skip_policy=eff_sp,
+        )
+    else:
+        combined = _combine_streams(proc.stdout, proc.stderr)
+        ev = evaluate_command_test_result(
+            proc.returncode,
+            combined,
+            skip_policy=eff_sp,
+            require_executed_tests=eff_req,
+        )
     snap = collect_git_snapshot(root, base_ref=base_ref)
     candidate_digest = compute_snapshot_candidate_digest(snap)
     return {
@@ -1661,8 +1857,8 @@ def run_verification_loop(
         "reason": ev.get("reason"),
         "exit_code": proc.returncode,
         "command": cmd,
-        "require_executed_tests": require_executed_tests,
-        "skip_policy": skip_policy,
+        "require_executed_tests": eff_req,
+        "skip_policy": eff_sp,
         "reporter": ev.get("reporter"),
         "partial_skips": ev.get("partial_skips", False),
         "tests_discovered": ev.get("tests_discovered"),
