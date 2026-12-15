@@ -225,3 +225,84 @@ class MaintenanceTests(unittest.TestCase):
         cup = json.loads(invoke_kit("upgrade", proj, "--plan", cplan_path, "--apply", code=1).stdout)
         self.assertEqual(cup["status"], "CONFLICT")
         self.assertFalse(cup["mutated"])
+
+    def test_standalone_gate_migration_binds_scope_and_policy_digest_and_verifies(self):
+        proj = self._make_dir("m-migrate-")
+        (proj / "AGENTS.md").write_text("# Team Guide\nSee .agent-harness/verify.py\n", encoding="utf-8")
+        (proj / ".agent-harness").mkdir()
+        (proj / ".agent-harness/verify.py").write_text(
+            '"""Run the reviewed local checks. Print one receipt to stdout, progress to stderr."""\n'
+            "from pathlib import Path\nHERE = Path(__file__).resolve().parent\ndef load_checks(): pass\n",
+            encoding="utf-8",
+        )
+        (proj / ".agent-harness/checks.json").write_text(
+            json.dumps({
+                "version": 1,
+                "checks": [
+                    {"id": "unit", "argv": ["{python}", "-c", "print('unit ok')"]},
+                    {"id": "build", "argv": ["{python}", "-c", "print('build ok')"]},
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        out = self._make_dir("m-migrate-out-")
+        pol_path = out / "team-policy.json"
+        pol_path.write_text(
+            json.dumps({
+                "version": 1,
+                "scope": "migrated-service",
+                "owner": "platform",
+                "review_required": False,
+                "mandatory_checks": [
+                    {"id": "unit", "min_evidence": "command", "skip_policy": "forbid"},
+                    {"id": "build", "min_evidence": "command", "skip_policy": "forbid"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        # Before migration: diagnose flags outdated template + unbound scope/policy_digest
+        diag1 = json.loads(invoke_kit("diagnose", proj, "--policy", pol_path).stdout)
+        self.assertEqual(diag1["status"], "OUTDATED")
+        self.assertTrue(any("scope_mismatch" in i for i in diag1["issues"]))
+        self.assertTrue(any("applied_policy_digest_mismatch" in i for i in diag1["issues"]))
+
+        uplan_path = out / "uplan.json"
+        uplan = json.loads(invoke_kit("upgrade-plan", proj, "--policy", pol_path, "--plan-out", uplan_path).stdout)
+        self.assertEqual(uplan["status"], "UPGRADE_PLANNED")
+        self.assertIn(".agent-harness/verify.py", uplan["changes"])
+        self.assertIn(".agent-harness/checks.json", uplan["changes"])
+
+        up = json.loads(invoke_kit("upgrade", proj, "--policy", pol_path, "--plan", uplan_path, "--apply").stdout)
+        self.assertEqual(up["status"], "UPGRADED")
+        self.assertEqual(up["retained_checks"], ["unit", "build"])
+
+        migrated_cfg = json.loads((proj / ".agent-harness/checks.json").read_text(encoding="utf-8"))
+        self.assertEqual(migrated_cfg["version"], 2)
+        self.assertEqual(migrated_cfg["scope"], "migrated-service")
+        self.assertEqual(migrated_cfg["policy_digest"], uplan["policy_digest"])
+        self.assertEqual(migrated_cfg["checks"][0]["argv"], ["{python}", "-c", "print('unit ok')"])
+
+        # After migration: CURRENT and ALREADY_CURRENT, and upgraded verify.py --policy passes with matching policy_digest
+        diag2 = json.loads(invoke_kit("diagnose", proj, "--policy", pol_path).stdout)
+        self.assertEqual(diag2["status"], "CURRENT")
+        uplan2 = json.loads(invoke_kit("upgrade-plan", proj, "--policy", pol_path).stdout)
+        self.assertEqual(uplan2["status"], "ALREADY_CURRENT")
+
+        vproc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py"), "--policy", str(pol_path)],
+            cwd=str(proj),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(vproc.returncode, 0, (vproc.stdout, vproc.stderr))
+        rec = json.loads(vproc.stdout)
+        self.assertEqual(rec["status"], "PASS")
+        self.assertEqual(rec["policy_digest"], uplan["policy_digest"])
+        rec_path = out / "rec.json"
+        rec_path.write_text(vproc.stdout, encoding="utf-8")
+        st = json.loads(invoke_kit("status", proj, "--policy", pol_path, "--receipt", rec_path).stdout)
+        self.assertEqual(st["state"], "READY")
+        self.assertEqual(st["invalidation_reasons"], [])

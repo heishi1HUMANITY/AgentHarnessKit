@@ -20,11 +20,18 @@ from tools.installer import (
 from tools.kit import (
     FOLDER,
     MARKERS,
+    _is_sha256_hex,
     build_plan_artifact,
     compute_target_root_sha256,
     inspect_root,
     regular,
     validate_plan_artifact,
+)
+from tools.policy import (
+    EVIDENCE_RANK,
+    effective_check_requirements,
+    resolve_effective_policy,
+    validate_checks_against_policy,
 )
 
 STATES = ("UNINITIALIZED", "ASSESSED", "PLANNED", "APPLIED", "VERIFIED", "READY")
@@ -458,6 +465,8 @@ def derive_adoption_state(
     mandatory_checks=None,
     *,
     policy_digest=None,
+    effective_policy=None,
+    active_exceptions=None,
     receipt_path=None,
     approval_path=None,
 ):
@@ -466,6 +475,30 @@ def derive_adoption_state(
     target_fp = compute_target_fingerprint(target)
     target_root_sha = compute_target_root_sha256(target)
     reasons = []
+
+    policy_param_valid = True
+    active_excs = active_exceptions
+    if effective_policy is not None:
+        if not isinstance(effective_policy, dict):
+            policy_param_valid = False
+            reasons.append("invalid_effective_policy")
+            effective_policy = None
+        else:
+            computed_pol_digest = _canonical_sha256(effective_policy)
+            if policy_digest is not None and policy_digest != computed_pol_digest:
+                policy_param_valid = False
+                reasons.append("policy_digest_mismatch")
+            else:
+                policy_digest = computed_pol_digest
+            if active_excs is None:
+                active_excs = [
+                    e for e in effective_policy.get("active_exceptions", [])
+                    if isinstance(e, dict) and "check_id" in e
+                ]
+    effective_requires_approval = bool(
+        policy_requires_approval
+        or (isinstance(effective_policy, dict) and effective_policy.get("review_required") is True)
+    )
 
     # 1. Assessment (computed read-only if omitted)
     if assessment is None:
@@ -490,12 +523,14 @@ def derive_adoption_state(
     plan_digest = None
     planned_checks = None
     planned_outputs = None
-    if assessed and plan is not None:
+    if assessed and plan is not None and policy_param_valid:
         plan_res = validate_plan_artifact(
             target,
             plan,
             policy_digest=policy_digest,
-            check_policy_digest=(policy_digest is not None),
+            effective_policy=effective_policy,
+            active_exceptions=active_excs,
+            check_policy_digest=True,
             allow_applied=True,
         )
         if plan_res["valid"]:
@@ -545,8 +580,21 @@ def derive_adoption_state(
                     or not isinstance(parsed.get("checks"), list)
                 ):
                     raise ValueError("invalid checks.json")
+                cfg_version = parsed["version"]
+                if cfg_version == 1 and set(parsed.keys()) != {"version", "checks"}:
+                    raise ValueError("v1 checks.json allows only version and checks")
+                if cfg_version == 2 and not set(parsed.keys()).issubset({"version", "scope", "policy_digest", "checks"}):
+                    raise ValueError("unexpected top-level field in v2 checks.json")
+                cfg_scope = parsed.get("scope")
+                if cfg_scope is not None and not isinstance(cfg_scope, str):
+                    raise ValueError("invalid scope in checks.json")
+                cfg_policy_digest = parsed.get("policy_digest")
+                if cfg_policy_digest is not None and not _is_sha256_hex(cfg_policy_digest):
+                    raise ValueError("invalid policy_digest in checks.json")
+
                 seen_live_ids = set()
                 live_check_defs = []
+                allowed_v2_fields = {"id", "argv", "kind", "report_path", "skip_policy", "require_executed_tests"}
                 for item in parsed["checks"]:
                     if (
                         not isinstance(item, dict)
@@ -557,6 +605,19 @@ def derive_adoption_state(
                         or not all(isinstance(arg, str) and bool(arg) and "\0" not in arg for arg in item["argv"])
                     ):
                         raise ValueError("invalid check entry in checks.json")
+                    if cfg_version == 1 and set(item.keys()) != {"id", "argv"}:
+                        raise ValueError("invalid v1 check fields in checks.json")
+                    if cfg_version == 2 and not set(item.keys()).issubset(allowed_v2_fields):
+                        raise ValueError("invalid v2 check fields in checks.json")
+                    ckind = item.get("kind", "command")
+                    if ckind not in ("command", "junit"):
+                        raise ValueError("invalid check kind in checks.json")
+                    if ckind == "junit" and not _is_nonempty_str(item.get("report_path")):
+                        raise ValueError("junit check missing report_path in checks.json")
+                    if "skip_policy" in item and item["skip_policy"] not in ("forbid", "allow_partial"):
+                        raise ValueError("invalid skip_policy in checks.json")
+                    if "require_executed_tests" in item and type(item["require_executed_tests"]) is not bool:
+                        raise ValueError("invalid require_executed_tests in checks.json")
                     seen_live_ids.add(item["id"])
                     live_check_defs.append({"id": item["id"], "argv": item["argv"]})
                 parsed_checks = parsed["checks"]
@@ -571,6 +632,25 @@ def derive_adoption_state(
                     adoption_mode = "gate_and_bundle"
                 else:
                     adoption_mode = "gate_only"
+
+                applied_policy_ok = policy_param_valid
+                if cfg_policy_digest is not None and effective_policy is None:
+                    applied_policy_ok = False
+                    if "missing_required_policy" not in reasons:
+                        reasons.append("missing_required_policy")
+                elif effective_policy is not None and policy_param_valid:
+                    pol_res = validate_checks_against_policy(
+                        parsed,
+                        effective_policy,
+                        active_excs,
+                        require_scope=True,
+                        expected_policy_digest=policy_digest,
+                    )
+                    if not pol_res["valid"]:
+                        applied_policy_ok = False
+                        for perr in pol_res["errors"]:
+                            if perr not in reasons:
+                                reasons.append(perr)
 
                 if planned:
                     checks_match = live_check_defs == planned_checks
@@ -588,9 +668,9 @@ def derive_adoption_state(
                             break
                     if not outputs_match:
                         reasons.append("applied_outputs_differ_from_plan")
-                    if assessed and checks_match and outputs_match:
+                    if assessed and checks_match and outputs_match and applied_policy_ok:
                         applied = True
-                elif assessed and plan is None:
+                elif assessed and plan is None and applied_policy_ok:
                     applied = True
             except (OSError, ValueError):
                 incomplete_install = True
@@ -627,7 +707,7 @@ def derive_adoption_state(
         live_dirty = None
         live_snapshot = None
 
-    # 4. Verified (fresh PASS receipt bound to live config, revision, dirty state, snapshot, and mandatory checks)
+    # 4. Verified (fresh PASS receipt bound to live config, revision, dirty state, snapshot, policy, and mandatory checks)
     verified = False
     if applied and not explicit_scaffold and bundle_status != "invalid":
         if not isinstance(receipt, dict):
@@ -641,6 +721,14 @@ def derive_adoption_state(
                 receipt_errors.append("missing_mandatory_ids:" + ",".join(missing_m))
             if receipt.get("scope_mismatch"):
                 receipt_errors.append("scope_mismatch")
+            if "policy_violations" in receipt:
+                pvs = receipt["policy_violations"]
+                if not isinstance(pvs, list) or pvs:
+                    receipt_errors.append("receipt_policy_violations")
+            if receipt.get("policy_digest") is not None and effective_policy is None:
+                receipt_errors.append("missing_required_policy")
+            elif effective_policy is not None and receipt.get("policy_digest") != policy_digest:
+                receipt_errors.append("stale_receipt_policy_mismatch")
             if not _is_nonempty_str(receipt.get("run")):
                 receipt_errors.append("missing_receipt_run_id")
             if live_config_sha and receipt.get("config_sha256") != live_config_sha:
@@ -682,15 +770,39 @@ def derive_adoption_state(
                     for r in results
                 ):
                     receipt_errors.append("junit_zero_executed_tests")
-                passed_ids = {
-                    r.get("id")
+                passed_rows = {
+                    r["id"]: r
                     for r in results
                     if isinstance(r, dict) and r.get("status") == "PASS" and _is_nonempty_str(r.get("id"))
                 }
-                req_ids = set(live_check_ids) | set(mandatory_checks or [])
+                passed_ids = set(passed_rows.keys())
+                policy_req_ids = (
+                    {c["id"] for c in effective_policy.get("mandatory_checks", [])}
+                    if effective_policy is not None
+                    else set()
+                )
+                req_ids = set(live_check_ids) | set(mandatory_checks or []) | policy_req_ids
                 missing_req = sorted(req_ids - passed_ids)
                 if missing_req:
                     receipt_errors.append("missing_mandatory_checks:" + ",".join(missing_req))
+
+                if effective_policy is not None:
+                    eff_reqs = effective_check_requirements(effective_policy, active_excs)
+                    for cid, eff in sorted(eff_reqs.items()):
+                        if cid not in passed_rows:
+                            continue
+                        row = passed_rows[cid]
+                        raw_kind = row.get("kind")
+                        actual_kind = raw_kind if isinstance(raw_kind, str) and raw_kind else "command"
+                        if EVIDENCE_RANK.get(actual_kind, 0) < EVIDENCE_RANK[eff["min_evidence"]]:
+                            receipt_errors.append(
+                                f"weak_evidence:{cid} requires {eff['min_evidence']}, got {actual_kind}"
+                            )
+                        if eff["skip_policy"] == "forbid":
+                            if row.get("partial_skips") is True or (
+                                type(row.get("tests_skipped")) is int and row["tests_skipped"] > 0
+                            ):
+                                receipt_errors.append(f"skipped_tests_forbidden:{cid}")
 
             if receipt_errors:
                 reasons.extend(receipt_errors)
@@ -699,7 +811,7 @@ def derive_adoption_state(
 
     # 5. Ready (strict mandatory policy approval bindings, collected without short-circuiting)
     approved = True
-    if policy_requires_approval:
+    if effective_requires_approval:
         approved = False
         approval_errors = []
         has_approval_dict = isinstance(approval, dict)
@@ -1018,5 +1130,93 @@ def explore_lifecycle_invariants(derive_fn=None):
             or STATE_INDEX.get(r13["state"], 99) >= STATE_INDEX["APPLIED"]
         ):
             violations.append(f"Case 13 bundle-only violation: {r13}")
+
+    # Cases 14-16: Policy-bound gate enforcement (omitted policy, command-only JUnit substitution, review_required auto-approval)
+    with TemporaryDirectory(prefix="kit-inv-pol-") as ptmp:
+        proot = Path(ptmp)
+        (proot / "package.json").write_text('{"scripts":{"test":"ok"}}', encoding="utf-8")
+        (proot / "package-lock.json").write_text("{}", encoding="utf-8")
+        eff_pol, eff_dig, eff_excs = resolve_effective_policy(json.dumps({
+            "version": 1,
+            "scope": "inv-policy",
+            "owner": "platform-sec",
+            "review_required": True,
+            "mandatory_checks": [{"id": "node-test", "min_evidence": "junit", "skip_policy": "forbid"}],
+        }).encode("utf-8"))
+        passess = inspect_root(proot)
+        pplan, pfiles = build_plan_artifact(
+            proot,
+            passess,
+            ["node-test"],
+            policy_digest=eff_dig,
+            effective_policy=eff_pol,
+            active_exceptions=eff_excs,
+        )
+        install_staged(proot, pfiles)
+        praw = (proot / ".agent-harness/checks.json").read_bytes()
+        pcfg_sha = hashlib.sha256(praw).hexdigest()
+        phead, pdirty, psnap = compute_workspace_evidence(proot, praw, checks=json.loads(praw.decode("utf-8"))["checks"])
+        pol_good_receipt = {
+            "run": "rp1",
+            "head": phead,
+            "dirty": pdirty,
+            "input_snapshot_sha256": psnap,
+            "config_sha256": pcfg_sha,
+            "policy_digest": eff_dig,
+            "policy_sha256": hashlib.sha256(b"pol").hexdigest(),
+            "status": "PASS",
+            "results": [{"id": "node-test", "kind": "junit", "status": "PASS", "tests_executed": 2}],
+            "missing_mandatory_ids": [],
+            "policy_violations": [],
+            "scope_mismatch": False,
+        }
+
+        # Case 14: Omitting required policy on a policy-bound installation fails closed
+        checked += 1
+        r14 = fn(proot, assessment=passess, plan=pplan, receipt=pol_good_receipt)
+        if STATE_INDEX.get(r14["state"], 99) >= STATE_INDEX["APPLIED"] or "missing_required_policy" not in r14.get("invalidation_reasons", []):
+            violations.append(f"Case 14 omitted policy violation: {r14}")
+
+        # Case 15: Command-only / omitted-kind receipt cannot satisfy junit mandatory check
+        checked += 1
+        cmd_receipt = dict(pol_good_receipt, results=[{"id": "node-test", "status": "PASS"}])
+        r15 = fn(
+            proot,
+            assessment=passess,
+            plan=pplan,
+            receipt=cmd_receipt,
+            effective_policy=eff_pol,
+            policy_digest=eff_dig,
+            active_exceptions=eff_excs,
+            approval={"approved": True, "plan_digest": pplan["plan_digest"], "receipt_run_id": "rp1"},
+        )
+        if STATE_INDEX.get(r15["state"], 99) >= STATE_INDEX["VERIFIED"]:
+            violations.append(f"Case 15 command-only JUnit substitution reached {r15['state']}: {r15}")
+
+        # Case 16: policy.review_required=True blocks READY even when policy_requires_approval=False, until bound approval is given
+        checked += 1
+        r16_no_app = fn(
+            proot,
+            assessment=passess,
+            plan=pplan,
+            receipt=pol_good_receipt,
+            policy_requires_approval=False,
+            effective_policy=eff_pol,
+            policy_digest=eff_dig,
+            active_exceptions=eff_excs,
+        )
+        r16_ok = fn(
+            proot,
+            assessment=passess,
+            plan=pplan,
+            receipt=pol_good_receipt,
+            policy_requires_approval=False,
+            effective_policy=eff_pol,
+            policy_digest=eff_dig,
+            active_exceptions=eff_excs,
+            approval={"approved": True, "plan_digest": pplan["plan_digest"], "receipt_run_id": "rp1", "policy_digest": eff_dig},
+        )
+        if r16_no_app["state"] != "VERIFIED" or r16_ok["state"] != "READY":
+            violations.append(f"Case 16 policy review_required violation: no_app={r16_no_app['state']}, ok={r16_ok['state']}")
 
     return {"passed": len(violations) == 0, "checked_cases": checked, "violations": violations}

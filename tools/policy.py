@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import re
 
 ALLOWED_TOP = frozenset({
     "version", "scope", "owner", "review_required", "mandatory_checks", "remove_checks", "exceptions",
@@ -14,6 +15,30 @@ ALLOWED_EXC = frozenset({
 })
 EVIDENCE_RANK = {"command": 1, "junit": 2}
 SKIP_RANK = {"allow_partial": 1, "forbid": 2}
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_iso_date(value, label="date"):
+    if not isinstance(value, str) or not _ISO_DATE_RE.fullmatch(value):
+        raise ValueError(f"Invalid {label} date: {value!r}")
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError as err:
+        raise ValueError(f"Invalid {label} date: {value!r}") from err
+
+
+def _canonical_exception_binding(exc):
+    item = {
+        "id": exc["id"],
+        "check_id": exc["check_id"],
+        "approved_by": exc["approved_by"],
+        "expires_on": exc["expires_on"],
+    }
+    if "allow_min_evidence" in exc:
+        item["allow_min_evidence"] = exc["allow_min_evidence"]
+    if "allow_skip_policy" in exc:
+        item["allow_skip_policy"] = exc["allow_skip_policy"]
+    return item
 
 
 def _unique_pairs(pairs):
@@ -88,10 +113,7 @@ def parse_policy(raw_bytes):
         for sfield in ("check_id", "reason", "approved_by"):
             if not isinstance(exc[sfield], str) or not exc[sfield].strip():
                 raise ValueError(f"Exception '{sfield}' must be non-empty.")
-        try:
-            datetime.date.fromisoformat(exc["expires_on"])
-        except (TypeError, ValueError) as err:
-            raise ValueError(f"Invalid expires_on date: {exc.get('expires_on')!r}") from err
+        _parse_iso_date(exc["expires_on"], "expires_on")
         if "allow_min_evidence" in exc and exc["allow_min_evidence"] not in EVIDENCE_RANK:
             raise ValueError("Invalid allow_min_evidence.")
         if "allow_skip_policy" in exc and exc["allow_skip_policy"] not in SKIP_RANK:
@@ -111,7 +133,7 @@ def parse_policy(raw_bytes):
 
 def merge_policies(org_baseline=None, project_overlay=None, as_of=None, require_org_baseline=False):
     """Merge kit defaults, organization baseline, and project overlay with exception checks."""
-    today = datetime.date.fromisoformat(as_of) if as_of else datetime.date.today()
+    today = _parse_iso_date(as_of, "as_of") if as_of is not None else datetime.date.today()
     errors = []
     if require_org_baseline and org_baseline is None:
         return {
@@ -136,7 +158,7 @@ def merge_policies(org_baseline=None, project_overlay=None, as_of=None, require_
         if not pol:
             continue
         for exc in pol.get("exceptions", []):
-            exp_date = datetime.date.fromisoformat(exc["expires_on"])
+            exp_date = _parse_iso_date(exc["expires_on"], "expires_on")
             if exp_date < today:
                 errors.append(f"expired_exception: {exc['id']} expired on {exc['expires_on']}.")
             elif src == "project" and org_baseline and exc["approved_by"] != org_baseline["owner"]:
@@ -192,7 +214,10 @@ def merge_policies(org_baseline=None, project_overlay=None, as_of=None, require_
             or (project_overlay or {}).get("review_required", False)
         ),
         "mandatory_checks": [merged_checks[k] for k in sorted(merged_checks)],
-        "active_exceptions": [e["id"] for e in all_exceptions],
+        "active_exceptions": [
+            _canonical_exception_binding(e)
+            for e in sorted(all_exceptions, key=lambda x: (x["id"], x["check_id"]))
+        ],
     }
     return {
         "status": "OK" if not errors else "INVALID",
@@ -203,22 +228,84 @@ def merge_policies(org_baseline=None, project_overlay=None, as_of=None, require_
     }
 
 
-def validate_checks_against_policy(checks_config, effective_policy, active_exceptions=None):
-    """Verify checks.json satisfies mandatory_checks and min_evidence rules."""
-    errors = []
-    by_id = {c["id"]: c for c in checks_config.get("checks", []) if isinstance(c, dict) and "id" in c}
+def resolve_effective_policy(raw_bytes, *, as_of=None):
+    """Parse and merge a single team policy JSON document, failing closed on any error."""
+    parsed = parse_policy(raw_bytes)
+    merged = merge_policies(project_overlay=parsed, as_of=as_of)
+    if merged["status"] != "OK":
+        raise ValueError("; ".join(merged["errors"]))
+    return merged["effective_policy"], merged["effective_policy_digest"], merged["active_exceptions"]
+
+
+def _resolve_active_exception_list(effective_policy, active_exceptions=None):
+    if active_exceptions is not None:
+        return [e for e in active_exceptions if isinstance(e, dict) and "check_id" in e]
+    return [
+        e for e in (effective_policy.get("active_exceptions", []) if isinstance(effective_policy, dict) else [])
+        if isinstance(e, dict) and "check_id" in e
+    ]
+
+
+def effective_check_requirements(effective_policy, active_exceptions=None):
+    """Return per-check effective min_evidence and skip_policy after applying matching active exceptions."""
     exc_by_check = {}
-    for exc in (active_exceptions or []):
+    for exc in _resolve_active_exception_list(effective_policy, active_exceptions):
         exc_by_check.setdefault(exc["check_id"], []).append(exc)
+
+    reqs = {}
+    for req in effective_policy.get("mandatory_checks", []):
+        cid = req["id"]
+        eff_ev = req["min_evidence"]
+        eff_sp = req.get("skip_policy", "forbid")
+        for exc in exc_by_check.get(cid, []):
+            allow_ev = exc.get("allow_min_evidence")
+            if allow_ev in EVIDENCE_RANK and EVIDENCE_RANK[allow_ev] < EVIDENCE_RANK[eff_ev]:
+                eff_ev = allow_ev
+            allow_sp = exc.get("allow_skip_policy")
+            if allow_sp in SKIP_RANK and SKIP_RANK[allow_sp] < SKIP_RANK[eff_sp]:
+                eff_sp = allow_sp
+        reqs[cid] = {"id": cid, "min_evidence": eff_ev, "skip_policy": eff_sp}
+    return reqs
+
+
+def validate_checks_against_policy(
+    checks_config,
+    effective_policy,
+    active_exceptions=None,
+    *,
+    require_scope=False,
+    expected_policy_digest=None,
+):
+    """Verify checks.json satisfies mandatory_checks, min_evidence, skip_policy, scope, and policy_digest."""
+    errors = []
+    if not isinstance(checks_config, dict):
+        return {"valid": False, "errors": ["invalid_checks_config"]}
+
+    expected_scope = effective_policy.get("scope")
+    if expected_scope is not None and (require_scope or "scope" in checks_config):
+        if checks_config.get("scope") != expected_scope:
+            errors.append("scope_mismatch")
+
+    if expected_policy_digest is not None:
+        if checks_config.get("policy_digest") != expected_policy_digest:
+            errors.append("applied_policy_digest_mismatch")
+
+    by_id = {c["id"]: c for c in checks_config.get("checks", []) if isinstance(c, dict) and "id" in c}
+    eff_reqs = effective_check_requirements(effective_policy, active_exceptions)
 
     for req in effective_policy.get("mandatory_checks", []):
         cid = req["id"]
+        eff = eff_reqs[cid]
         if cid not in by_id:
             errors.append(f"missing_mandatory_check:{cid}")
             continue
-        actual_kind = by_id[cid].get("kind", "command")
-        if EVIDENCE_RANK.get(actual_kind, 0) < EVIDENCE_RANK[req["min_evidence"]]:
-            allowed = any(e.get("allow_min_evidence") == actual_kind for e in exc_by_check.get(cid, []))
-            if not allowed:
-                errors.append(f"weak_evidence:{cid} requires {req['min_evidence']}, got {actual_kind}")
+        chk = by_id[cid]
+        raw_kind = chk.get("kind", "command")
+        actual_kind = raw_kind if isinstance(raw_kind, str) else "command"
+        if EVIDENCE_RANK.get(actual_kind, 0) < EVIDENCE_RANK[eff["min_evidence"]]:
+            errors.append(f"weak_evidence:{cid} requires {eff['min_evidence']}, got {actual_kind}")
+        raw_sp = chk.get("skip_policy", "forbid")
+        actual_sp = raw_sp if isinstance(raw_sp, str) else ""
+        if SKIP_RANK.get(actual_sp, 0) < SKIP_RANK[eff["skip_policy"]]:
+            errors.append(f"weak_skip_policy:{cid} requires {eff['skip_policy']}, got {raw_sp}")
     return {"valid": len(errors) == 0, "errors": errors}

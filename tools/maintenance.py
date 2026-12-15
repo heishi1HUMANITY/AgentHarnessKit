@@ -8,6 +8,7 @@ from pathlib import Path
 
 from tools.installer import BUNDLE_DIR, inspect_harness_layout, validate_output_path, validate_target_root
 from tools.kit import FOLDER, compute_input_snapshot, inspect_root, regular
+from tools.policy import validate_checks_against_policy
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -49,7 +50,7 @@ def _harness_snapshot(root):
     return snap
 
 
-def diagnose_harness(root, policy=None):
+def diagnose_harness(root, policy=None, *, policy_digest=None, active_exceptions=None):
     """Read-only diagnostic of an installed harness without writing or executing target scripts."""
     target = Path(root).resolve(strict=True)
     harness_dir = target / FOLDER
@@ -205,11 +206,23 @@ def diagnose_harness(root, policy=None):
         if not any(mod in " ".join(c.get("argv", [])) for c in cfg["checks"])
     ]
     missing_checks = []
+    policy_issues = []
     if policy:
         req_ids = [c["id"] for c in policy.get("mandatory_checks", [])]
         missing_checks = [cid for cid in req_ids if cid not in configured]
         if missing_checks:
             issues.append(f"Missing mandatory policy checks: {missing_checks}")
+        pol_res = validate_checks_against_policy(
+            cfg,
+            policy,
+            active_exceptions,
+            require_scope=True,
+            expected_policy_digest=policy_digest,
+        )
+        for err in pol_res["errors"]:
+            if not err.startswith("missing_mandatory_check:"):
+                policy_issues.append(err)
+                issues.append(f"Policy compliance issue: {err}")
     elif not configured:
         missing_checks = sorted(inv.get("candidates", {}).keys())
         if missing_checks:
@@ -230,7 +243,7 @@ def diagnose_harness(root, policy=None):
 
     if template_status == "manually_edited" or layout["bundle_status"] == "invalid":
         status = "CONFLICT"
-    elif template_status == "outdated_known" or cfg.get("version") == 1 or missing_checks or obsolete:
+    elif template_status == "outdated_known" or cfg.get("version") == 1 or missing_checks or policy_issues or obsolete:
         status = "OUTDATED"
     else:
         status = "CURRENT"
@@ -252,10 +265,10 @@ def diagnose_harness(root, policy=None):
     }
 
 
-def plan_upgrade(root, policy=None, policy_digest=None):
+def plan_upgrade(root, policy=None, policy_digest=None, active_exceptions=None):
     """Build a non-destructive reviewed upgrade plan without mutating target."""
     target = validate_target_root(root, kit_root=KIT)
-    diag = diagnose_harness(target, policy=policy)
+    diag = diagnose_harness(target, policy=policy, policy_digest=policy_digest, active_exceptions=active_exceptions)
     if diag["status"] == "BUNDLE_ONLY":
         raise ValueError(
             "Cannot plan verification-gate upgrade for a bundle-only installation (BUNDLE_ONLY). "
@@ -277,12 +290,26 @@ def plan_upgrade(root, policy=None, policy_digest=None):
     if diag["template_status"] == "outdated_known":
         changes[f"{FOLDER}/verify.py"] = tpl_verify
 
-    if cfg.get("version") == 1:
-        upgraded_checks = [
-            {"id": c["id"], "argv": c["argv"], "kind": c.get("kind", "command")}
-            for c in cfg["checks"]
-        ]
-        new_cfg = {"version": 2, "checks": upgraded_checks}
+    needs_policy_bind = policy is not None and (
+        cfg.get("scope") != policy.get("scope") or cfg.get("policy_digest") != policy_digest
+    )
+    if cfg.get("version") == 1 or needs_policy_bind:
+        upgraded_checks = []
+        for c in cfg["checks"]:
+            entry = dict(c)
+            entry.setdefault("kind", "command")
+            upgraded_checks.append(entry)
+        new_cfg = {"version": 2}
+        if policy is not None:
+            new_cfg["scope"] = policy["scope"]
+            if policy_digest is not None:
+                new_cfg["policy_digest"] = policy_digest
+        else:
+            if "scope" in cfg:
+                new_cfg["scope"] = cfg["scope"]
+            if "policy_digest" in cfg:
+                new_cfg["policy_digest"] = cfg["policy_digest"]
+        new_cfg["checks"] = upgraded_checks
         changes[f"{FOLDER}/checks.json"] = json.dumps(new_cfg, indent=2) + "\n"
 
     status = "CONFLICT" if conflicts else ("ALREADY_CURRENT" if not changes else "UPGRADE_PLANNED")

@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AgentHarnessKit independent verification policy",
+  "title": "AgentHarnessKit independent verification policy (deprecated legacy format)",
+  "description": "Deprecated standalone verifier policy format using mandatory_ids. Migrate to team-policy.schema.json (mandatory_checks) so plan, apply, verify.py, and status share one canonical policy_digest.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "mandatory_ids"],

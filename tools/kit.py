@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -90,7 +91,13 @@ from tools.installer import (
     validate_target_root,
 )
 from tools.php_discovery import discover_php
-from tools.policy import merge_policies, parse_policy
+from tools.policy import (
+    effective_check_requirements,
+    merge_policies,
+    parse_policy,
+    resolve_effective_policy,
+    validate_checks_against_policy,
+)
 from tools.skill_bundle import apply_skill_bundle
 
 
@@ -196,11 +203,82 @@ def inspect_root(root):
     return result
 
 
-def _render_files(inventory, requested, *, include_agents_md):
+def _render_files(
+    inventory,
+    requested,
+    *,
+    include_agents_md,
+    effective_policy=None,
+    policy_digest=None,
+    active_exceptions=None,
+):
     candidates = inventory["candidates"]
     if len(set(requested)) != len(requested) or set(requested) - candidates.keys():
         raise ValueError("Unknown or duplicate --check. Choose IDs from assess.")
-    config = {"version": 1, "checks": [{"id": key, "argv": candidates[key]} for key in requested]}
+
+    if effective_policy is None:
+        config = {"version": 1, "checks": [{"id": key, "argv": candidates[key]} for key in requested]}
+    else:
+        expected_digest = _canonical_sha256(effective_policy)
+        if policy_digest is None:
+            policy_digest = expected_digest
+        elif policy_digest != expected_digest:
+            raise ValueError("Policy digest mismatch with effective policy.")
+
+        mandatory_ids = [req["id"] for req in effective_policy.get("mandatory_checks", [])]
+        missing_mandatory = [cid for cid in mandatory_ids if cid not in requested]
+        if missing_mandatory:
+            not_discovered = [cid for cid in missing_mandatory if cid not in candidates]
+            detail = ", ".join(f"missing_mandatory_check:{cid}" for cid in missing_mandatory)
+            if not_discovered:
+                detail += f" (not discovered in target: {', '.join(not_discovered)})"
+            raise ValueError(f"Selected checks do not satisfy policy: {detail}")
+
+        eff_reqs = effective_check_requirements(effective_policy, active_exceptions)
+        rendered_checks = []
+        for key in requested:
+            req = eff_reqs.get(key)
+            if req is not None:
+                if req["min_evidence"] == "junit":
+                    if not re.fullmatch(r"[A-Za-z0-9._-]+", key):
+                        raise ValueError(f"Invalid check id for JUnit report path: {key!r}")
+                    rendered_checks.append({
+                        "id": key,
+                        "argv": candidates[key],
+                        "kind": "junit",
+                        "report_path": f"build/junit-{key}.xml",
+                        "skip_policy": req["skip_policy"],
+                    })
+                else:
+                    rendered_checks.append({
+                        "id": key,
+                        "argv": candidates[key],
+                        "kind": "command",
+                        "skip_policy": req["skip_policy"],
+                    })
+            else:
+                rendered_checks.append({
+                    "id": key,
+                    "argv": candidates[key],
+                    "kind": "command",
+                    "skip_policy": "forbid",
+                })
+        config = {
+            "version": 2,
+            "scope": effective_policy["scope"],
+            "policy_digest": policy_digest,
+            "checks": rendered_checks,
+        }
+        pol_check = validate_checks_against_policy(
+            config,
+            effective_policy,
+            active_exceptions,
+            require_scope=True,
+            expected_policy_digest=policy_digest,
+        )
+        if not pol_check["valid"]:
+            raise ValueError("Selected checks do not satisfy policy: " + ", ".join(pol_check["errors"]))
+
     files = {
         FOLDER + "/checks.json": json.dumps(config, indent=2) + "\n",
         FOLDER + "/verify.py": (KIT / "templates/verify.py").read_text(encoding="utf-8"),
@@ -210,11 +288,18 @@ def _render_files(inventory, requested, *, include_agents_md):
     return files
 
 
-def render(root, inventory, requested):
+def render(root, inventory, requested, *, effective_policy=None, policy_digest=None, active_exceptions=None):
     layout = inspect_harness_layout(root, kit_root=KIT)
     if not layout["can_install_gate"]:
         raise ValueError(layout["install_conflict_reason"])
-    return _render_files(inventory, requested, include_agents_md=not os.path.lexists(root / "AGENTS.md"))
+    return _render_files(
+        inventory,
+        requested,
+        include_agents_md=not os.path.lexists(root / "AGENTS.md"),
+        effective_policy=effective_policy,
+        policy_digest=policy_digest,
+        active_exceptions=active_exceptions,
+    )
 
 
 def install(root, files):
@@ -340,13 +425,35 @@ def compute_input_snapshot(root):
     return snapshot
 
 
-def build_plan_artifact(root, inventory, requested, scaffold_only=False, policy_digest=None):
+def build_plan_artifact(
+    root,
+    inventory,
+    requested,
+    scaffold_only=False,
+    policy_digest=None,
+    *,
+    effective_policy=None,
+    active_exceptions=None,
+):
     """Build a versioned, digest-bound install plan artifact without mutating target."""
     if scaffold_only and requested:
         raise ValueError("--scaffold-only cannot be combined with --check.")
     if not scaffold_only and not requested:
         raise ValueError("Select at least one --check or pass --scaffold-only.")
-    files = render(root, inventory, requested)
+    if effective_policy is not None:
+        computed = _canonical_sha256(effective_policy)
+        if policy_digest is None:
+            policy_digest = computed
+        elif policy_digest != computed:
+            raise ValueError("Policy digest mismatch with effective policy.")
+    files = render(
+        root,
+        inventory,
+        requested,
+        effective_policy=effective_policy,
+        policy_digest=policy_digest,
+        active_exceptions=active_exceptions,
+    )
     layout = inspect_harness_layout(root, kit_root=KIT)
     checks = [{"id": key, "argv": inventory["candidates"][key]} for key in requested]
     preserved_paths = sorted(
@@ -370,7 +477,16 @@ def build_plan_artifact(root, inventory, requested, scaffold_only=False, policy_
     return body, files
 
 
-def validate_plan_artifact(root, plan_data, *, policy_digest=None, check_policy_digest=False, allow_applied=False):
+def validate_plan_artifact(
+    root,
+    plan_data,
+    *,
+    policy_digest=None,
+    effective_policy=None,
+    active_exceptions=None,
+    check_policy_digest=False,
+    allow_applied=False,
+):
     """Validate an emitted install plan artifact against current target state without mutating disk."""
     def _fail(reason, message):
         return {
@@ -423,7 +539,7 @@ def validate_plan_artifact(root, plan_data, *, policy_digest=None, check_policy_
 
     if "policy_digest" in plan_data:
         pd = plan_data["policy_digest"]
-        if pd is not None and (not isinstance(pd, str) or not pd.strip()):
+        if pd is not None and not _is_sha256_hex(pd):
             return _fail("invalid_plan_artifact", "Invalid install plan policy_digest.")
 
     if compute_plan_digest(plan_data) != plan_data["plan_digest"]:
@@ -473,8 +589,22 @@ def validate_plan_artifact(root, plan_data, *, policy_digest=None, check_policy_
     if bundle_preserved != (plan_snapshot[FOLDER] == "DIR"):
         return _fail("invalid_plan_artifact", _PRESERVED_DIFFER)
 
-    if check_policy_digest and plan_data.get("policy_digest") != policy_digest:
-        return _fail("plan_policy_mismatch", "Policy digest mismatch between plan and current --policy.")
+    if effective_policy is not None:
+        computed_pol = _canonical_sha256(effective_policy)
+        if policy_digest is not None and policy_digest != computed_pol:
+            return _fail("plan_policy_mismatch", "Policy digest mismatch with effective policy.")
+        policy_digest = computed_pol
+
+    plan_pol_digest = plan_data.get("policy_digest")
+    if check_policy_digest or policy_digest is not None or effective_policy is not None or plan_pol_digest is not None:
+        if plan_pol_digest is not None and effective_policy is None:
+            if policy_digest is None:
+                return _fail("missing_required_policy", "Plan requires --policy matching its policy_digest.")
+            if policy_digest != plan_pol_digest:
+                return _fail("plan_policy_mismatch", "Policy digest mismatch between plan and current --policy.")
+            return _fail("missing_required_policy", "Effective policy is required to verify a policy-bound plan.")
+        if plan_pol_digest != policy_digest:
+            return _fail("plan_policy_mismatch", "Policy digest mismatch between plan and current --policy.")
 
     target = Path(root).resolve(strict=True)
     if plan_data["target_root_sha256"] != compute_target_root_sha256(target):
@@ -536,9 +666,23 @@ def validate_plan_artifact(root, plan_data, *, policy_digest=None, check_policy_
 
     try:
         if not allow_applied:
-            files = render(target, live_inventory, requested)
+            files = render(
+                target,
+                live_inventory,
+                requested,
+                effective_policy=effective_policy,
+                policy_digest=policy_digest,
+                active_exceptions=active_exceptions,
+            )
         else:
-            files = _render_files(live_inventory, requested, include_agents_md="AGENTS.md" not in preserved_paths)
+            files = _render_files(
+                live_inventory,
+                requested,
+                include_agents_md="AGENTS.md" not in preserved_paths,
+                effective_policy=effective_policy,
+                policy_digest=policy_digest,
+                active_exceptions=active_exceptions,
+            )
     except ValueError as exc:
         return _fail("stale_plan_outputs_changed", str(exc))
 
@@ -574,12 +718,14 @@ def validate_plan_artifact(root, plan_data, *, policy_digest=None, check_policy_
     }
 
 
-def verify_plan_and_render(root, plan_data, policy_digest=None):
+def verify_plan_and_render(root, plan_data, policy_digest=None, *, effective_policy=None, active_exceptions=None):
     """Verify exact plan integrity and current inputs before writing any file."""
     result = validate_plan_artifact(
         root,
         plan_data,
         policy_digest=policy_digest,
+        effective_policy=effective_policy,
+        active_exceptions=active_exceptions,
         check_policy_digest=True,
         allow_applied=False,
     )
@@ -703,23 +849,19 @@ def main(argv=None):
         from tools.maintenance import apply_upgrade, diagnose_harness, plan_upgrade
     if args.action == "diagnose":
         pol = None
+        pol_dig = None
+        pol_excs = None
         if args.policy:
-            merged = merge_policies(project_overlay=parse_policy(args.policy.read_bytes()))
-            if merged["status"] != "OK":
-                raise ValueError("; ".join(merged["errors"]))
-            pol = merged["effective_policy"]
-        print(json.dumps(diagnose_harness(root, policy=pol), indent=2))
+            pol, pol_dig, pol_excs = resolve_effective_policy(args.policy.read_bytes())
+        print(json.dumps(diagnose_harness(root, policy=pol, policy_digest=pol_dig, active_exceptions=pol_excs), indent=2))
         return
     if args.action == "upgrade-plan":
         pol = None
         pol_dig = None
+        pol_excs = None
         if args.policy:
-            merged = merge_policies(project_overlay=parse_policy(args.policy.read_bytes()))
-            if merged["status"] != "OK":
-                raise ValueError("; ".join(merged["errors"]))
-            pol = merged["effective_policy"]
-            pol_dig = merged["effective_policy_digest"]
-        uplan = plan_upgrade(args.target, policy=pol, policy_digest=pol_dig)
+            pol, pol_dig, pol_excs = resolve_effective_policy(args.policy.read_bytes())
+        uplan = plan_upgrade(args.target, policy=pol, policy_digest=pol_dig, active_exceptions=pol_excs)
         if args.plan_out:
             out_r = args.plan_out.resolve()
             if out_r == root or out_r.is_relative_to(root):
@@ -733,10 +875,7 @@ def main(argv=None):
             raise ValueError("upgrade requires --plan PATH from upgrade-plan.")
         pol_dig = None
         if args.policy:
-            merged = merge_policies(project_overlay=parse_policy(args.policy.read_bytes()))
-            if merged["status"] != "OK":
-                raise ValueError("; ".join(merged["errors"]))
-            pol_dig = merged["effective_policy_digest"]
+            _, pol_dig, _ = resolve_effective_policy(args.policy.read_bytes())
         uplan = json.loads(args.plan.read_text(encoding="utf-8"))
         res = apply_upgrade(args.target, uplan, policy_digest=pol_dig, apply=args.apply)
         print(json.dumps(res, indent=2))
@@ -757,13 +896,11 @@ def main(argv=None):
     if args.action == "status":
         from tools.lifecycle import derive_adoption_state
 
+        eff_pol = None
         policy_digest = None
+        active_excs = None
         if args.policy:
-            parsed_pol = parse_policy(args.policy.read_bytes())
-            merged_pol = merge_policies(project_overlay=parsed_pol)
-            if merged_pol["status"] != "OK":
-                raise ValueError("; ".join(merged_pol["errors"]))
-            policy_digest = merged_pol["effective_policy_digest"]
+            eff_pol, policy_digest, active_excs = resolve_effective_policy(args.policy.read_bytes())
         plan_data = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
         receipt_data = json.loads(args.receipt.read_text(encoding="utf-8")) if args.receipt else None
         approval_data = json.loads(args.approval.read_text(encoding="utf-8")) if args.approval else None
@@ -775,6 +912,8 @@ def main(argv=None):
             policy_requires_approval=args.require_approval,
             mandatory_checks=args.mandatory_check or None,
             policy_digest=policy_digest,
+            effective_policy=eff_pol,
+            active_exceptions=active_excs,
             receipt_path=args.receipt,
             approval_path=args.approval,
         )
@@ -785,17 +924,21 @@ def main(argv=None):
         print(json.dumps(data, indent=2))
         return
     root = validate_target_root(args.target, kit_root=KIT)
+    eff_pol = None
     policy_digest = None
+    active_excs = None
     if args.policy:
-        parsed_pol = parse_policy(args.policy.read_bytes())
-        merged_pol = merge_policies(project_overlay=parsed_pol)
-        if merged_pol["status"] != "OK":
-            raise ValueError("; ".join(merged_pol["errors"]))
-        policy_digest = merged_pol["effective_policy_digest"]
+        eff_pol, policy_digest, active_excs = resolve_effective_policy(args.policy.read_bytes())
 
     if args.action == "plan":
         plan_artifact, files = build_plan_artifact(
-            root, data, args.check, scaffold_only=args.scaffold_only, policy_digest=policy_digest
+            root,
+            data,
+            args.check,
+            scaffold_only=args.scaffold_only,
+            policy_digest=policy_digest,
+            effective_policy=eff_pol,
+            active_exceptions=active_excs,
         )
         print(f"Target: {root}")
         if "AGENTS.md" not in files:
@@ -820,7 +963,13 @@ def main(argv=None):
         if not args.plan:
             raise ValueError("apply requires --plan PATH from a reviewed plan invocation.")
         plan_data = json.loads(args.plan.read_text(encoding="utf-8"))
-        files = verify_plan_and_render(root, plan_data, policy_digest=policy_digest)
+        files = verify_plan_and_render(
+            root,
+            plan_data,
+            policy_digest=policy_digest,
+            effective_policy=eff_pol,
+            active_exceptions=active_excs,
+        )
         print(f"Target: {root}")
         print("Plan integrity verified (human authorization remains separate).")
         if "AGENTS.md" not in files:

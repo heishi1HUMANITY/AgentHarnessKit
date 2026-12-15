@@ -9,6 +9,7 @@
     "dirty",
     "input_snapshot_sha256",
     "config_sha256",
+    "policy_digest",
     "policy_sha256",
     "status",
     "results",
@@ -21,6 +22,7 @@
     "dirty": {"type": ["boolean", "null"]},
     "input_snapshot_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
     "config_sha256": {"type": ["string", "null"]},
+    "policy_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
     "policy_sha256": {"type": ["string", "null"]},
     "status": {"type": "string", "enum": ["PASS", "FAIL", "PARTIAL", "NOT_RUN"]},
     "results": {
@@ -28,6 +30,10 @@
       "items": {"type": "object"}
     },
     "missing_mandatory_ids": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "policy_violations": {
       "type": "array",
       "items": {"type": "string"}
     },
