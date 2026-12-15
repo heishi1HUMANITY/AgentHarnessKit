@@ -1,6 +1,7 @@
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -314,3 +315,307 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(by_id["node-test"]["kind"], "junit")
         self.assertEqual(by_id["node-test"]["report_path"], "build/junit-node-test.xml")
         self.assertEqual(by_id["node-build"]["kind"], "command")
+
+    def test_org_policy_cli_precedence_exceptions_midrun_mutation_and_lifecycle_end_to_end(self):
+        work = Path(mkdtemp(prefix="kit-org-pol-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        proj = work / "proj"
+        proj.mkdir()
+        (proj / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8")
+        (proj / "tests").mkdir()
+        (proj / "tests/test_ok.py").write_text(
+            "import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (proj / "pytest.py").write_text("import sys\nprint('1 passed')\nsys.exit(0)\n", encoding="utf-8")
+        (proj / "package.json").write_text(json.dumps({"scripts": {"build": "echo b"}}), encoding="utf-8")
+        (proj / "package-lock.json").write_text("{}", encoding="utf-8")
+
+        org_doc = {
+            "version": 1,
+            "scope": "acme-org",
+            "owner": "platform-sec",
+            "review_required": True,
+            "mandatory_checks": [
+                {"id": "pytest", "min_evidence": "junit", "skip_policy": "forbid"},
+            ],
+        }
+        org_path = work / "org-policy.json"
+        org_path.write_text(json.dumps(org_doc, indent=2), encoding="utf-8")
+
+        # 1. Missing required org baseline fails closed (exit 1) without writing files
+        plan_missing_org = work / "missing-org-plan.json"
+        res_req = invoke_kit(
+            "plan", proj, "--check", "pytest",
+            "--require-org-policy", "--plan-out", plan_missing_org, code=1,
+        )
+        self.assertIn("missing_mandatory_policy", res_req.stderr)
+        self.assertFalse(plan_missing_org.exists())
+
+        # 2. Disallowed actions reject --org-policy / --require-org-policy with exit 2
+        for bad_args in (
+            ("assess", proj, "--org-policy", org_path),
+            ("bundle", proj, "--org-policy", org_path),
+            ("ci-propose", proj, "--require-org-policy"),
+        ):
+            invoke_kit(*bad_args, code=2)
+
+        # 3. Project overlay weakening org checks or deleting org checks without org-owner approval fails closed
+        bad_overlays = [
+            (
+                "delete-org-check",
+                {"version": 1, "scope": "web", "owner": "app-team", "mandatory_checks": [], "remove_checks": ["pytest"]},
+                "cannot_delete_org_check",
+            ),
+            (
+                "weaken-no-exc",
+                {
+                    "version": 1, "scope": "web", "owner": "app-team",
+                    "mandatory_checks": [{"id": "pytest", "min_evidence": "command"}],
+                },
+                "conflict_weaken_evidence",
+            ),
+            (
+                "wrong-approver",
+                {
+                    "version": 1, "scope": "web", "owner": "app-team",
+                    "mandatory_checks": [{"id": "pytest", "min_evidence": "command"}],
+                    "exceptions": [{
+                        "id": "EXC-WRONG", "check_id": "pytest", "reason": "temp",
+                        "approved_by": "app-team", "expires_on": "2099-12-31", "allow_min_evidence": "command",
+                    }],
+                },
+                "unapproved_exception",
+            ),
+            (
+                "expired-exc",
+                {
+                    "version": 1, "scope": "web", "owner": "app-team",
+                    "mandatory_checks": [{"id": "pytest", "min_evidence": "command"}],
+                    "exceptions": [{
+                        "id": "EXC-EXP", "check_id": "pytest", "reason": "old",
+                        "approved_by": "platform-sec", "expires_on": "2020-01-01", "allow_min_evidence": "command",
+                    }],
+                },
+                "expired_exception",
+            ),
+        ]
+        for tag, overlay_doc, expected_err in bad_overlays:
+            ov_path = work / f"bad-{tag}.json"
+            ov_path.write_text(json.dumps(overlay_doc), encoding="utf-8")
+            bad_plan = work / f"bad-{tag}-plan.json"
+            r = invoke_kit(
+                "plan", proj, "--check", "pytest",
+                "--org-policy", org_path, "--policy", ov_path, "--require-org-policy",
+                "--plan-out", bad_plan, code=1,
+            )
+            self.assertIn(expected_err, r.stderr, (tag, r.stderr))
+            self.assertFalse(bad_plan.exists(), tag)
+
+        # Duplicate exception ID across org baseline and project overlay fails closed
+        org_with_exc = json.loads(json.dumps(org_doc))
+        org_with_exc["exceptions"] = [{
+            "id": "EXC-DUP", "check_id": "pytest", "reason": "org",
+            "approved_by": "platform-sec", "expires_on": "2099-12-31", "allow_min_evidence": "command",
+        }]
+        proj_with_dup = {
+            "version": 1, "scope": "web", "owner": "app-team",
+            "mandatory_checks": [{"id": "pytest", "min_evidence": "command"}],
+            "exceptions": [{
+                "id": "EXC-DUP", "check_id": "pytest", "reason": "proj",
+                "approved_by": "platform-sec", "expires_on": "2099-12-31", "allow_min_evidence": "command",
+            }],
+        }
+        dup_res = merge_policies(
+            parse_policy(json.dumps(org_with_exc).encode("utf-8")),
+            parse_policy(json.dumps(proj_with_dup).encode("utf-8")),
+            as_of="2026-12-15",
+        )
+        self.assertEqual(dup_res["status"], "INVALID")
+        self.assertTrue(any("duplicate_exception_id" in e for e in dup_res["errors"]))
+
+        # 4. Valid active org-owner exception succeeds end-to-end across plan -> apply -> verify -> status -> diagnose -> upgrade
+        valid_overlay = {
+            "version": 1,
+            "scope": "web-app",
+            "owner": "app-team",
+            "review_required": False,
+            "mandatory_checks": [
+                {"id": "pytest", "min_evidence": "command", "skip_policy": "forbid"},
+            ],
+            "exceptions": [{
+                "id": "EXC-VALID",
+                "check_id": "pytest",
+                "reason": "migrating pytest junit reporter",
+                "approved_by": "platform-sec",
+                "expires_on": "2099-12-31",
+                "allow_min_evidence": "command",
+            }],
+        }
+        ov_valid_path = work / "valid-overlay.json"
+        ov_valid_path.write_text(json.dumps(valid_overlay, indent=2), encoding="utf-8")
+
+        # Digest parity between tools/policy.py and standalone templates/verify.py
+        sys.path.insert(0, str(KIT / "templates"))
+        try:
+            vmod = importlib.import_module("verify")
+            importlib.reload(vmod)
+            eff_tools, dig_tools, _ = resolve_effective_policy(
+                ov_valid_path.read_bytes(),
+                org_raw_bytes=org_path.read_bytes(),
+                as_of="2026-12-15",
+                require_org_baseline=True,
+            )
+            eff_verify = vmod.load_effective_policy(
+                project_raw=ov_valid_path.read_bytes(),
+                org_raw=org_path.read_bytes(),
+                as_of="2026-12-15",
+                require_org_baseline=True,
+            )
+            self.assertEqual(eff_verify["policy_digest"], dig_tools)
+            self.assertEqual(eff_verify["expected_scope"], "acme-org/web-app")
+            self.assertTrue(eff_verify["review_required"])
+            # Org-only digest parity
+            _, org_only_dig, _ = resolve_effective_policy(None, org_raw_bytes=org_path.read_bytes(), as_of="2026-12-15")
+            org_only_v = vmod.load_effective_policy(org_raw=org_path.read_bytes(), as_of="2026-12-15")
+            self.assertEqual(org_only_v["policy_digest"], org_only_dig)
+        finally:
+            sys.path.remove(str(KIT / "templates"))
+
+        plan_ok = work / "org-plan.json"
+        invoke_kit(
+            "plan", proj, "--check", "pytest",
+            "--org-policy", org_path, "--policy", ov_valid_path, "--require-org-policy",
+            "--plan-out", plan_ok,
+        )
+        # Omitting --org-policy at apply fails closed
+        invoke_kit("apply", proj, "--plan", plan_ok, "--policy", ov_valid_path, code=1)
+        self.assertFalse((proj / ".agent-harness").exists())
+
+        invoke_kit(
+            "apply", proj, "--plan", plan_ok,
+            "--org-policy", org_path, "--policy", ov_valid_path, "--require-org-policy",
+        )
+        installed_cfg = json.loads((proj / ".agent-harness/checks.json").read_text(encoding="utf-8"))
+        plan_obj = json.loads(plan_ok.read_text(encoding="utf-8"))
+        self.assertEqual(installed_cfg["scope"], "acme-org/web-app")
+        self.assertEqual(installed_cfg["policy_digest"], plan_obj["policy_digest"])
+
+        run_env = dict(os.environ, PYTHONPATH=str(proj), PYTHONDONTWRITEBYTECODE="1")
+        # verify.py with --require-org-policy but no --org-policy fails closed (exit 2 NOT_RUN)
+        v_missing_org = subprocess.run(
+            [sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py"), "--policy", str(ov_valid_path), "--require-org-policy"],
+            cwd=str(proj),
+            env=run_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(v_missing_org.returncode, 2, (v_missing_org.stdout, v_missing_org.stderr))
+        self.assertEqual(json.loads(v_missing_org.stdout)["status"], "NOT_RUN")
+
+        # verify.py omitting --org-policy fails policy_digest binding (exit 2)
+        v_no_org = subprocess.run(
+            [sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py"), "--policy", str(ov_valid_path)],
+            cwd=str(proj),
+            env=run_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(v_no_org.returncode, 2, (v_no_org.stdout, v_no_org.stderr))
+
+        # verify.py with both --org-policy and --policy passes unchanged installed checks and emits combined policy_sha256 + policy_digest
+        v_ok = subprocess.run(
+            [
+                sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py"),
+                "--org-policy", str(org_path), "--policy", str(ov_valid_path), "--require-org-policy",
+            ],
+            cwd=str(proj),
+            env=run_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(v_ok.returncode, 0, (v_ok.stdout, v_ok.stderr))
+        receipt = json.loads(v_ok.stdout)
+        self.assertEqual(receipt["status"], "PASS")
+        self.assertEqual(receipt["policy_digest"], plan_obj["policy_digest"])
+        self.assertIsNotNone(receipt["policy_sha256"])
+        receipt_path = work / "receipt.json"
+        receipt_path.write_text(v_ok.stdout, encoding="utf-8")
+
+        # status requires approval because org baseline set review_required=True (project overlay cannot weaken it)
+        st_ver = json.loads(
+            invoke_kit(
+                "status", proj, "--plan", plan_ok, "--org-policy", org_path, "--policy", ov_valid_path,
+                "--require-org-policy", "--receipt", receipt_path,
+            ).stdout
+        )
+        self.assertEqual(st_ver["state"], "VERIFIED", st_ver)
+
+        # Providing approval bound to plan_digest + combined policy_sha256 + policy_digest advances status to READY
+        approval_path = work / "approval.json"
+        approval_path.write_text(
+            json.dumps({
+                "approved": True,
+                "approved_by": "platform-sec",
+                "plan_digest": plan_obj["plan_digest"],
+                "receipt_run_id": receipt["run"],
+                "policy_digest": receipt["policy_digest"],
+                "policy_sha256": receipt["policy_sha256"],
+            }),
+            encoding="utf-8",
+        )
+        st_ready = json.loads(
+            invoke_kit(
+                "status", proj, "--plan", plan_ok, "--org-policy", org_path, "--policy", ov_valid_path,
+                "--require-org-policy", "--receipt", receipt_path, "--approval", approval_path,
+            ).stdout
+        )
+        self.assertEqual(st_ready["state"], "READY", st_ready)
+
+        # diagnose, upgrade-plan, and upgrade accept --org-policy + --policy + --require-org-policy cleanly
+        diag = json.loads(
+            invoke_kit("diagnose", proj, "--org-policy", org_path, "--policy", ov_valid_path, "--require-org-policy").stdout
+        )
+        self.assertEqual(diag["status"], "CURRENT", diag)
+        uplan_path = work / "uplan.json"
+        uplan = json.loads(
+            invoke_kit(
+                "upgrade-plan", proj, "--org-policy", org_path, "--policy", ov_valid_path,
+                "--require-org-policy", "--plan-out", uplan_path,
+            ).stdout
+        )
+        self.assertEqual(uplan["status"], "ALREADY_CURRENT", uplan)
+        up_preview = json.loads(
+            invoke_kit(
+                "upgrade", proj, "--plan", uplan_path, "--org-policy", org_path,
+                "--policy", ov_valid_path, "--require-org-policy",
+            ).stdout
+        )
+        self.assertEqual(up_preview["status"], "ALREADY_CURRENT", up_preview)
+
+        # 5. Mid-run mutation of --org-policy during verify.py downgrades receipt to PARTIAL (exit 2)
+        mut_org = work / "mut-org.json"
+        mut_org.write_text(org_path.read_text(encoding="utf-8"), encoding="utf-8")
+        mut_cfg = json.loads(json.dumps(installed_cfg))
+        mut_cfg["checks"][0]["argv"] = [
+            "{python}",
+            "-c",
+            f"from pathlib import Path; p = Path({str(mut_org)!r}); p.write_text(p.read_text(encoding='utf-8') + ' ', encoding='utf-8'); print('1 passed in 0.01s')",
+        ]
+        (proj / ".agent-harness/checks.json").write_text(json.dumps(mut_cfg, indent=2) + "\n", encoding="utf-8")
+        v_mut = subprocess.run(
+            [
+                sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py"),
+                "--org-policy", str(mut_org), "--policy", str(ov_valid_path), "--require-org-policy",
+            ],
+            cwd=str(proj),
+            env=run_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(v_mut.returncode, 2, (v_mut.stdout, v_mut.stderr))
+        self.assertEqual(json.loads(v_mut.stdout)["status"], "PARTIAL")

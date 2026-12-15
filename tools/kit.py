@@ -1173,14 +1173,14 @@ def verify_plan_and_render(root, plan_data, policy_digest=None, *, effective_pol
 
 ACTION_ALLOWED_OPTIONS = {
     "assess": frozenset(),
-    "plan": frozenset({"check", "scaffold_only", "plan_out", "policy"}),
-    "apply": frozenset({"plan", "policy"}),
-    "status": frozenset({"plan", "policy", "receipt", "approval", "require_approval", "mandatory_check"}),
+    "plan": frozenset({"check", "scaffold_only", "plan_out", "policy", "org_policy", "require_org_policy"}),
+    "apply": frozenset({"plan", "policy", "org_policy", "require_org_policy"}),
+    "status": frozenset({"plan", "policy", "org_policy", "require_org_policy", "receipt", "approval", "require_approval", "mandatory_check"}),
     "recover": frozenset({"plan", "apply"}),
     "bundle": frozenset({"skill", "apply"}),
-    "diagnose": frozenset({"policy"}),
-    "upgrade-plan": frozenset({"policy", "plan_out"}),
-    "upgrade": frozenset({"policy", "plan", "apply"}),
+    "diagnose": frozenset({"policy", "org_policy", "require_org_policy"}),
+    "upgrade-plan": frozenset({"policy", "org_policy", "require_org_policy", "plan_out"}),
+    "upgrade": frozenset({"policy", "org_policy", "require_org_policy", "plan", "apply"}),
     "ci-propose": frozenset({"policy"}),
     "ci-verify": frozenset({"policy", "baseline", "candidate", "receipt", "approval"}),
 }
@@ -1191,6 +1191,8 @@ _OPTION_FLAGS = (
     ("plan_out", "--plan-out"),
     ("plan", "--plan"),
     ("policy", "--policy"),
+    ("org_policy", "--org-policy"),
+    ("require_org_policy", "--require-org-policy"),
     ("apply", "--apply"),
     ("receipt", "--receipt"),
     ("approval", "--approval"),
@@ -1210,7 +1212,9 @@ def build_parser():
     parser.add_argument("--scaffold-only", action="store_true", help="explicitly plan an empty scaffold gate")
     parser.add_argument("--plan-out", type=Path, help="write reviewed plan JSON outside target (for plan)")
     parser.add_argument("--plan", type=Path, help="exact reviewed plan JSON (required for apply, optional for status/recover)")
-    parser.add_argument("--policy", type=Path, help="team policy JSON path (optional for plan/apply/status)")
+    parser.add_argument("--policy", type=Path, help="project team policy JSON path (optional for plan/apply/status/diagnose/upgrade-plan/upgrade)")
+    parser.add_argument("--org-policy", type=Path, help="organization baseline team policy JSON path (optional for plan/apply/status/diagnose/upgrade-plan/upgrade)")
+    parser.add_argument("--require-org-policy", action="store_true", help="require --org-policy organization baseline")
     parser.add_argument("--apply", action="store_true", help="authorize file removal during recover")
     parser.add_argument("--receipt", type=Path, help="verify.py receipt JSON path for status")
     parser.add_argument("--approval", type=Path, help="approval JSON path for status")
@@ -1254,7 +1258,19 @@ def validate_cli_invocation(argv):
         errors.append("upgrade requires --plan PATH from upgrade-plan.")
     elif args.action == "ci-verify" and (not args.baseline or not args.candidate or not args.receipt):
         errors.append("ci-verify requires --baseline, --candidate, and --receipt.")
+    if args.require_org_policy and not args.org_policy:
+        errors.append("--require-org-policy requires --org-policy PATH.")
     return {"valid": not errors, "errors": errors}
+
+
+def _resolve_cli_policy(args):
+    if not args.policy and not args.org_policy and not args.require_org_policy:
+        return None, None, None
+    return resolve_effective_policy(
+        args.policy.read_bytes() if args.policy else None,
+        org_raw_bytes=args.org_policy.read_bytes() if args.org_policy else None,
+        require_org_baseline=bool(args.require_org_policy),
+    )
 
 
 def main(argv=None):
@@ -1285,19 +1301,11 @@ def main(argv=None):
     if args.action in ("diagnose", "upgrade-plan", "upgrade"):
         from tools.maintenance import apply_upgrade, diagnose_harness, plan_upgrade
     if args.action == "diagnose":
-        pol = None
-        pol_dig = None
-        pol_excs = None
-        if args.policy:
-            pol, pol_dig, pol_excs = resolve_effective_policy(args.policy.read_bytes())
+        pol, pol_dig, pol_excs = _resolve_cli_policy(args)
         print(json.dumps(diagnose_harness(root, policy=pol, policy_digest=pol_dig, active_exceptions=pol_excs), indent=2))
         return
     if args.action == "upgrade-plan":
-        pol = None
-        pol_dig = None
-        pol_excs = None
-        if args.policy:
-            pol, pol_dig, pol_excs = resolve_effective_policy(args.policy.read_bytes())
+        pol, pol_dig, pol_excs = _resolve_cli_policy(args)
         uplan = plan_upgrade(args.target, policy=pol, policy_digest=pol_dig, active_exceptions=pol_excs)
         if args.plan_out:
             out_r = args.plan_out.resolve()
@@ -1310,9 +1318,7 @@ def main(argv=None):
     if args.action == "upgrade":
         if not args.plan:
             raise ValueError("upgrade requires --plan PATH from upgrade-plan.")
-        pol_dig = None
-        if args.policy:
-            _, pol_dig, _ = resolve_effective_policy(args.policy.read_bytes())
+        _, pol_dig, _ = _resolve_cli_policy(args)
         uplan = json.loads(args.plan.read_text(encoding="utf-8"))
         res = apply_upgrade(args.target, uplan, policy_digest=pol_dig, apply=args.apply)
         print(json.dumps(res, indent=2))
@@ -1333,11 +1339,7 @@ def main(argv=None):
     if args.action == "status":
         from tools.lifecycle import derive_adoption_state
 
-        eff_pol = None
-        policy_digest = None
-        active_excs = None
-        if args.policy:
-            eff_pol, policy_digest, active_excs = resolve_effective_policy(args.policy.read_bytes())
+        eff_pol, policy_digest, active_excs = _resolve_cli_policy(args)
         plan_data = json.loads(args.plan.read_text(encoding="utf-8")) if args.plan else None
         receipt_data = json.loads(args.receipt.read_text(encoding="utf-8")) if args.receipt else None
         approval_data = json.loads(args.approval.read_text(encoding="utf-8")) if args.approval else None
@@ -1361,11 +1363,7 @@ def main(argv=None):
         print(json.dumps(data, indent=2))
         return
     root = validate_target_root(args.target, kit_root=KIT)
-    eff_pol = None
-    policy_digest = None
-    active_excs = None
-    if args.policy:
-        eff_pol, policy_digest, active_excs = resolve_effective_policy(args.policy.read_bytes())
+    eff_pol, policy_digest, active_excs = _resolve_cli_policy(args)
 
     if args.action == "plan":
         plan_artifact, files = build_plan_artifact(

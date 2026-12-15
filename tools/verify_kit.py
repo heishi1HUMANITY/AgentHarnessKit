@@ -245,9 +245,9 @@ def _check_stdlib_only(root):
     errors = []
     stdlib = set(sys.stdlib_module_names) | {"__future__", "tools"}
     targets = sorted((root / "tools").glob("*.py"))
-    tpl = root / "templates/verify.py"
-    if tpl.is_file():
-        targets.append(tpl)
+    tpl_dir = root / "templates"
+    if tpl_dir.is_dir():
+        targets.extend(sorted(tpl_dir.glob("*.py")))
     if not targets:
         return {"id": "stdlib-only", "status": "FAIL", "errors": ["No Python tool files found"]}
 
