@@ -1,12 +1,18 @@
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import mkdtemp
 import unittest
 
-from tools.ci_integration import evaluate_protected_changes, propose_ci_integration
+from tools.ci_integration import (
+    _minimal_workflow_yaml,
+    evaluate_protected_changes,
+    propose_ci_integration,
+    validate_ci_policy,
+)
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -87,8 +93,53 @@ class CIIntegrationTests(unittest.TestCase):
         fresh = self._make_dir("ci-fresh-")
         prop_fresh = propose_ci_integration(fresh)
         self.assertEqual(prop_fresh["proposal_kind"], "minimal_new_workflow")
-        self.assertNotIn("kit-ci.yml", prop_fresh["proposed_workflow_yaml"])
-        self.assertIn("verify.py", prop_fresh["proposed_workflow_yaml"])
+        self.assertTrue(prop_fresh["pinned_actions"])
+        self.assertTrue(prop_fresh["policy_trust_boundary"]["never_read_pr_workspace_policy"])
+        self.assertEqual(prop_fresh["policy_trust_boundary"]["gate_policy_schema"], "schemas/team-policy.schema.json")
+        self.assertEqual(prop_fresh["policy_trust_boundary"]["protected_surface_policy_schema"], "schemas/ci-policy.schema.json")
+
+        # Both generated workflow YAML and shipped minimal-gate-workflow.yml pin all actions to 40-char SHAs,
+        # declare least-privilege permissions, and never feed PR-workspace policy/ci-policy files to verify.py
+        example_wf = (KIT / "examples/ci-integration/minimal-gate-workflow.yml").read_text(encoding="utf-8")
+        for label, wf_text in (("proposed", prop_fresh["proposed_workflow_yaml"]), ("example", example_wf)):
+            self.assertNotIn("kit-ci.yml", wf_text, label)
+            self.assertIn("permissions:\n  contents: read", wf_text, label)
+            self.assertIn("- run: python .agent-harness/verify.py\n", wf_text, label)
+            self.assertNotIn("--policy .agent-harness/ci-policy.json", wf_text, label)
+            self.assertNotIn("--policy .agent-harness/policy.json", wf_text, label)
+            uses_lines = re.findall(r"^\s*-\s*uses:\s*([^\s#]+)", wf_text, re.MULTILINE)
+            self.assertGreaterEqual(len(uses_lines), 2, (label, uses_lines))
+            for ref in uses_lines:
+                self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", (label, ref))
+                self.assertNotRegex(ref, r"@v\d+", (label, ref))
+
+        # External trusted policy path accepted; PR-workspace, ci-policy, relative, and shell-injection paths rejected
+        ext_yaml = _minimal_workflow_yaml("$RUNNER_TEMP/trusted-team-policy.json")
+        self.assertIn("- run: python .agent-harness/verify.py --policy $RUNNER_TEMP/trusted-team-policy.json\n", ext_yaml)
+        for bad_path in (
+            ".agent-harness/ci-policy.json",
+            ".agent-harness/policy.json",
+            "$GITHUB_WORKSPACE/policy.json",
+            "${GITHUB_WORKSPACE}/policy.json",
+            "${{ github.workspace }}/policy.json",
+            "relative/policy.json",
+            "/etc/ci-policy.json",
+            "$RUNNER_TEMP/../policy.json",
+            "$RUNNER_TEMP/pol.json; echo pwned",
+            "$RUNNER_TEMP/pol.json\n      - run: echo pwned",
+            "$RUNNER_TEMP/$(whoami).json",
+        ):
+            with self.assertRaises(ValueError, msg=bad_path):
+                _minimal_workflow_yaml(bad_path)
+
+        # validate_ci_policy and propose_ci_integration reject bool version and malformed policies
+        bad_bool_pol = dict(_policy(), version=True)
+        with self.assertRaises(ValueError):
+            validate_ci_policy(bad_bool_pol)
+        with self.assertRaises(ValueError):
+            propose_ci_integration(fresh, policy=bad_bool_pol)
+        with self.assertRaises(ValueError):
+            propose_ci_integration(fresh, policy={"version": 1})
 
     def test_blocks_self_digest_tamper_stale_receipt_skipped_job_post_approval_and_missing_external(self):
         base = _base_manifest()

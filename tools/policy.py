@@ -152,12 +152,17 @@ def merge_policies(org_baseline=None, project_overlay=None, as_of=None, require_
             "errors": ["At least one policy (org_baseline or project_overlay) is required."],
         }
 
-    # Check all exceptions for expiry first
+    # Check all exceptions for expiry, org-owner approval, and cross-layer duplicate IDs
     all_exceptions = []
+    seen_exc_ids = set()
     for src, pol in (("org", org_baseline), ("project", project_overlay)):
         if not pol:
             continue
         for exc in pol.get("exceptions", []):
+            if exc["id"] in seen_exc_ids:
+                errors.append(f"duplicate_exception_id: {exc['id']} defined in both org baseline and project overlay.")
+                continue
+            seen_exc_ids.add(exc["id"])
             exp_date = _parse_iso_date(exc["expires_on"], "expires_on")
             if exp_date < today:
                 errors.append(f"expired_exception: {exc['id']} expired on {exc['expires_on']}.")
@@ -228,10 +233,16 @@ def merge_policies(org_baseline=None, project_overlay=None, as_of=None, require_
     }
 
 
-def resolve_effective_policy(raw_bytes, *, as_of=None):
-    """Parse and merge a single team policy JSON document, failing closed on any error."""
-    parsed = parse_policy(raw_bytes)
-    merged = merge_policies(project_overlay=parsed, as_of=as_of)
+def resolve_effective_policy(raw_bytes=None, *, org_raw_bytes=None, as_of=None, require_org_baseline=False):
+    """Parse and merge organization baseline and/or project overlay policies, failing closed on any error."""
+    org_parsed = parse_policy(org_raw_bytes) if org_raw_bytes is not None else None
+    proj_parsed = parse_policy(raw_bytes) if raw_bytes is not None else None
+    merged = merge_policies(
+        org_baseline=org_parsed,
+        project_overlay=proj_parsed,
+        as_of=as_of,
+        require_org_baseline=require_org_baseline,
+    )
     if merged["status"] != "OK":
         raise ValueError("; ".join(merged["errors"]))
     return merged["effective_policy"], merged["effective_policy_digest"], merged["active_exceptions"]

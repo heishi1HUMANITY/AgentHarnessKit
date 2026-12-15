@@ -97,29 +97,63 @@ def inspect_existing_ci(root):
     }
 
 
-def _minimal_workflow_yaml(policy_path=".agent-harness/ci-policy.json"):
+PINNED_CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+PINNED_SETUP_PYTHON_ACTION = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0"
+_SAFE_EXTERNAL_POLICY_PATH_RE = re.compile(r"^(?:\$RUNNER_TEMP|\$\{RUNNER_TEMP\}|)/[A-Za-z0-9_./-]+$")
+
+
+def _validate_external_gate_policy_path(gate_policy_path):
+    if not isinstance(gate_policy_path, str) or not gate_policy_path:
+        raise ValueError("gate_policy_path must be a non-empty string when provided.")
+    lowered = gate_policy_path.lower()
+    if any(ch in gate_policy_path for ch in ("\n", "\r", ";", "&", "|", "`", ">", "<", "'", '"', " ", "\t")):
+        raise ValueError("gate_policy_path must not contain whitespace, newlines, or shell metacharacters.")
+    if "$(" in gate_policy_path or "github_workspace" in lowered or "github.workspace" in lowered:
+        raise ValueError("gate_policy_path must not reference PR workspace variables or command substitutions.")
+    if ".." in gate_policy_path.split("/") or ".agent-harness" in lowered.split("/"):
+        raise ValueError("gate_policy_path must stay outside .agent-harness and must not contain '..'.")
+    if lowered.endswith("/ci-policy.json") or lowered == "ci-policy.json":
+        raise ValueError("Do not pass ci-policy.json to verify.py --policy; keep ci-verify policy separate.")
+    if not _SAFE_EXTERNAL_POLICY_PATH_RE.fullmatch(gate_policy_path):
+        raise ValueError(
+            "gate_policy_path must be an external trusted path ($RUNNER_TEMP/<rel>, ${RUNNER_TEMP}/<rel>, or absolute path)."
+        )
+    return gate_policy_path
+
+
+def _minimal_workflow_yaml(gate_policy_path=None):
+    verify_cmd = "python .agent-harness/verify.py"
+    if gate_policy_path is not None:
+        safe_path = _validate_external_gate_policy_path(gate_policy_path)
+        verify_cmd = f"python .agent-harness/verify.py --policy {safe_path}"
     return (
         "name: AgentHarness Gate\n\n"
         "on:\n"
         "  pull_request:\n"
         "  push:\n"
         "    branches: [main]\n\n"
+        "permissions:\n"
+        "  contents: read\n\n"
         "jobs:\n"
         "  harness-gate:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
-        "      - uses: actions/checkout@v4\n"
-        "      - uses: actions/setup-python@v5\n"
+        f"      - uses: {PINNED_CHECKOUT_ACTION}\n"
+        f"      - uses: {PINNED_SETUP_PYTHON_ACTION}\n"
         "        with:\n"
         "          python-version: '3.12'\n"
-        f"      - run: python .agent-harness/verify.py --policy {policy_path}\n"
+        "      # Never pass a PR-workspace policy file or ci-policy.json to verify.py --policy.\n"
+        "      # To enforce a Team Policy (schemas/team-policy.schema.json), fetch it from the\n"
+        "      # protected base branch or an external store into $RUNNER_TEMP before running verify.py.\n"
+        "      # Run protected-surface kit.py ci-verify (schemas/ci-policy.schema.json) separately.\n"
+        f"      - run: {verify_cmd}\n"
     )
 
 
 def propose_ci_integration(root, policy=None):
     """Build an opt-in, non-mutating CI integration proposal preserving existing jobs."""
     existing = inspect_existing_ci(root)
-    pol = policy or {}
+    pol = validate_ci_policy(policy) if policy is not None else {}
     required_jobs = list(pol.get("required_jobs") or existing["preserved_jobs"] or ["harness-gate"])
     if "harness-gate" not in required_jobs:
         required_jobs.append("harness-gate")
@@ -144,6 +178,14 @@ def propose_ci_integration(root, policy=None):
         "mutated": False,
         "opt_in_required": True,
         "kit_ci_isolated": True,
+        "pinned_actions": True,
+        "policy_trust_boundary": {
+            "gate_policy_schema": "schemas/team-policy.schema.json",
+            "gate_policy_source": "external_or_protected_base_only",
+            "protected_surface_policy_schema": "schemas/ci-policy.schema.json",
+            "protected_surface_check_command": "kit.py ci-verify",
+            "never_read_pr_workspace_policy": True,
+        },
         "proposal_kind": proposal_kind,
         "target_workflow": target_workflow,
         "existing_ci": existing,
@@ -163,7 +205,7 @@ def validate_ci_policy(policy):
     """Validate trusted CI policy structure and fail closed on missing or invalid fields."""
     if not isinstance(policy, dict):
         raise ValueError("CI policy must be a JSON object.")
-    if policy.get("version") != 1:
+    if type(policy.get("version")) is not int or policy["version"] != 1:
         raise ValueError("CI policy version must be 1.")
     for key in ("required_jobs", "protected_surfaces", "owner_authority_source"):
         if key not in policy:
