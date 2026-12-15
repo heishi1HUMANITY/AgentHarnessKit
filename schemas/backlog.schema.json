@@ -30,7 +30,7 @@
             "type": "array",
             "items": {"type": "string"}
           },
-          "priority": {"type": ["string", "null"], "enum": ["P0", "P1", "P2", null]},
+          "priority": {"type": ["string", "null"], "minLength": 1},
           "milestone": {
             "type": ["object", "null"],
             "additionalProperties": false,

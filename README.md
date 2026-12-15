@@ -20,9 +20,9 @@
 
 導入済みの仕組みを点検する場合は `harness-audit`、同じミスの再発を防ぐ場合は `harness-improvement` を指定します。全11スキルは [AI 向け入口](AGENTS.md) から辿れます。
 
-## Issue 駆動で進める (`ticket-flow`)
+## 任意のリファレンス運用: Issue 駆動で進める (`ticket-flow`)
 
-キット自身のバックログや GitHub Issue を依存関係付きで選び、9 段階の契約に沿って進める場合は [Issue 駆動デリバリ](skills/issue-driven-development/SKILL.md)、発見事項の起票・依存関係検証・Kanban 同期には [Issue トリアージ](skills/issue-triage/SKILL.md) と `tools/ticket_flow.py` を使います。
+`tools/ticket_flow.py` は対象プロジェクトへのハーネス導入に必須ではなく、**設定ファイル（`--config` / `.agent-harness/ticket-flow.json`、[ticket-flow-config.schema.json](schemas/ticket-flow-config.schema.json)）でポリシー調整できる 1 つのリファレンス運用**です。GitHub / GitHub Enterprise Server / オフラインフィクスチャの Issue を依存関係付きで進める場合は [Issue 駆動デリバリ](skills/issue-driven-development/SKILL.md) および [Issue トリアージ](skills/issue-triage/SKILL.md) を利用できます。別のトラッカーや非 Python スタックを使うチームでも、[独立レビュー](skills/independent-review/SKILL.md)（`packet` / `packet-check` / `review validate` / `review verify`）は GitHub Issue 番号や `unittest` なしで単独利用できます。
 
 ```sh
 python tools/ticket_flow.py next --github
@@ -31,11 +31,13 @@ python tools/ticket_flow.py graph --github
 python tools/ticket_flow.py triage preview --proposal proposal.json --github
 python tools/ticket_flow.py board sync --config board.json --issue 16 --target in_progress --actor agent-1
 python tools/ticket_flow.py deliver preflight --repo-root . --base main
+python tools/ticket_flow.py packet --repo-root . --base main --ref PROJ-123 --criteria "Boundary rule enforced" --out /tmp/packet.json
 ```
 
+- **設定によるポリシー切り替え**: `--config`（または対象リポジトリ直下の `.agent-harness/ticket-flow.json`）で GitHub Enterprise Server のホスト、任意マイルストーン、優先度ラベル、ブランチ接頭辞、保護ブランチパターン、検証コマンド（未指定時は `.agent-harness/verify.py` を自動検出）を構成できます。
 - **次に着手できる Issue を選ぶ**: `next` は設定されたフェーズ順・優先度・残余パス長・下流件数で 1 件を選びます（トラッキング親・作業中・オープン PR あり・未完了ブロッカーありは除外）。
 - **途中のセッションから再開する**: `python tools/ticket_flow.py run resume --state <state.json>` で既存の claim を二重取得せずに再開位置を確認できます。
-- **読み取り専用のレビューパケット**: `packet` / `packet-check` は差分・未追跡ファイル・検証結果をまとめ、秘密情報と実装者の判定を除外し、入力変更時の陳腐化を検出します。
+- **読み取り専用のレビューパケット**: `packet` / `packet-check` は `--issue` なしのトラッカー非依存レビューにも対応し、差分・未追跡ファイル・検証結果をまとめ、秘密情報と実装者の判定を除外し、入力変更時の陳腐化を検出します。
 - **引き継ぎとチェックポイント証拠**: [ticket-flow-handoff](patterns/ticket-flow-handoff.md) に新規セッション向けの再現手順と Phase 0 の検証記録をまとめています。
 
 ## 1分で試す

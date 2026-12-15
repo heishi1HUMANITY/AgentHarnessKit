@@ -7,16 +7,25 @@ description: Enforceable design review, implementation review, and re-review bou
 
 Use a fresh read-only context (independent agent or human reviewer) when available and authorized. Otherwise stop as `reviewer_unavailable` or explicitly mark the result as `self` (which cannot pass an independent review gate). Do not represent a second prompt in the same conversation as independent.
 
+This workflow is **tracker-neutral and stack-neutral**: it does not require GitHub integer issue IDs, `ticket_flow` backlog state, or Python `unittest`.
+
 ## Review packet and result schema
 
-Build the review packet using `python tools/ticket_flow.py packet --repo-root . --issue 13 --base main --criteria "<criterion>" --out "<OUTSIDE/packet.json>"` (see [review_packet.py](../../tools/review_packet.py)) so raw secrets and the implementer's verdict are excluded automatically.
+Build a local read-only review packet via [review_packet.py](../../tools/review_packet.py) so raw secrets and the implementer's verdict are excluded automatically. `--issue` is optional; pass `--ref <ID>` for any external tracker or omit both for standalone branch reviews:
 
-Record the review disposition in JSON matching [review-result.schema.json](../../schemas/review-result.schema.json) and validate it via [review_gate.py](../../tools/review_gate.py):
+```sh
+python tools/ticket_flow.py packet --repo-root . --base main --criteria "<criterion>" --out "<OUTSIDE/packet.json>"
+python tools/ticket_flow.py packet --repo-root . --base main --ref PROJ-123 --criteria "<criterion>" --out "<OUTSIDE/packet.json>"
+python tools/ticket_flow.py packet-check --packet "<OUTSIDE/packet.json>" --repo-root . --base main
+```
+
+Record the review disposition in JSON matching [review-result.schema.json](../../schemas/review-result.schema.json) and validate it via [review_gate.py](../../tools/review_gate.py). For `review verify`, full mode runs configured `verification.command` (`--config` or `.agent-harness/ticket-flow.json`), then `.agent-harness/verify.py` when present, falling back to Python `unittest` only when neither exists; pass `--command` for any stack or `--build-only` for non-test build checks:
 
 ```sh
 python tools/ticket_flow.py review validate --result review.json --packet packet.json --author-id author-1 --designer-id designer-1
-python tools/ticket_flow.py review verify --mode affected --module tests.test_review_gate
 python tools/ticket_flow.py review verify --mode full
+python tools/ticket_flow.py review verify --mode affected --module tests.test_review_gate
+python tools/ticket_flow.py review verify --command node --command=--test --command pass.test.mjs
 ```
 
 ## Gate rules

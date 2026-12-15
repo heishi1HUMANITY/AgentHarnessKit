@@ -8,9 +8,14 @@ import sys
 from tempfile import mkdtemp
 import unittest
 
+from unittest import mock
+
 from tools.backlog import (
     analyze_backlog,
+    detect_github_remote,
     fetch_github_backlog,
+    load_backlog_fixture,
+    parse_github_remote_url,
     select_named,
     select_next,
     select_wave,
@@ -23,7 +28,18 @@ from tools.delivery import (
 )
 from tools.review_gate import bind_review_approval_to_head, evaluate_review_gate
 from tools.review_packet import generate_review_packet, verify_packet_freshness
-from tools.workflow import advance_stage, init_run, resume_run, validate_run_state
+from tools.ticket_flow import validate_cli_invocation
+from tools.workflow import (
+    _persistable_packet_evidence,
+    advance_stage,
+    init_run,
+    resume_run,
+    validate_run_state,
+)
+from tools.workflow_config import (
+    load_workflow_config,
+    validate_workflow_config,
+)
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -1920,3 +1936,213 @@ class ReviewPacketAndCLITests(unittest.TestCase):
         })
         self.assertEqual(st_wt_auto["stages"]["pr_ci_merge"]["head_binding"]["mode"], "working_tree_to_commit")
         self.assertTrue(validate_run_state(json.loads(json.dumps(st_wt_auto)))["valid"])
+
+    def test_workflow_config_ghes_detection_custom_priorities_and_protected_patterns(self):
+        # 1. Config validation: defaults, partial merge, strict rejections
+        default_cfg = validate_workflow_config({"version": 1})
+        self.assertEqual(default_cfg["github"]["hosts"], ["github.com"])
+        self.assertTrue(default_cfg["milestones"]["required"])
+        self.assertEqual(default_cfg["branches"]["prefix"], "feat/issue-")
+        self.assertEqual(default_cfg["branches"]["protected_patterns"], ["main", "master"])
+
+        for bad in (
+            {"version": True},
+            {"version": 2},
+            {"version": 1, "unknown": 1},
+            {"version": 1, "github": {"hosts": ["https://ghe.example.com"]}},
+            {"version": 1, "milestones": {"required": "no"}},
+            {"version": 1, "branches": {"prefix": "/bad"}},
+            {"version": 1, "branches": {"prefix": "feat..bad"}},
+            {
+                "version": 1,
+                "priorities": {
+                    "order": ["S0", "S1"],
+                    "labels": {"S0": ["shared"], "S1": ["SHARED"]},
+                },
+            },
+            {"version": 1, "priorities": {"order": ["S0", "S1"], "wave_priority": "P2"}},
+            {"version": 1, "verification": {"skip_policy": "ignore"}},
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                validate_workflow_config(bad)
+
+        # 2. GHES remote URL parsing & fail-closed unknown host rejection
+        for url in (
+            "https://ghe.corp.internal/platform/service.git",
+            "https://user@ghe.corp.internal:8443/platform/service/",
+            "git@ghe.corp.internal:platform/service.git",
+            "ssh://git@ghe.corp.internal:2222/platform/service.git",
+        ):
+            parsed = parse_github_remote_url(url, allowed_hosts=["github.com", "ghe.corp.internal"])
+            self.assertEqual(parsed, {"host": "ghe.corp.internal", "repo": "platform/service"})
+            with self.assertRaises(ValueError):
+                parse_github_remote_url(url)
+
+        # Real git remote detection with GHES host
+        repo = Path(mkdtemp(prefix="kit-ghes-"))
+        self.addCleanup(_rmtree_readonly, repo)
+        _git(repo, "init")
+        _git(repo, "remote", "add", "origin", "git@ghe.corp.internal:acme/payments.git")
+        with self.assertRaises(ValueError):
+            detect_github_remote(repo_root=repo)
+        det = detect_github_remote(repo_root=repo, allowed_hosts=["github.com", "ghe.corp.internal"])
+        self.assertEqual(det, {"host": "ghe.corp.internal", "repo": "acme/payments"})
+
+        # fetch_github_backlog propagates --hostname and GH_HOST for GHES
+        seen_calls = []
+
+        def fake_run(cmd, **kwargs):
+            seen_calls.append((cmd, kwargs.get("env", {}).get("GH_HOST")))
+            if "pullRequests(" in " ".join(cmd):
+                body = {"data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}}
+            else:
+                body = {"data": {"repository": {"issues": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+
+        with mock.patch("tools.backlog.subprocess.run", side_effect=fake_run):
+            snap = fetch_github_backlog(
+                repo="acme/payments",
+                host="ghe.corp.internal",
+            )
+        self.assertTrue(snap["complete"])
+        self.assertGreaterEqual(len(seen_calls), 2)
+        for cmd, gh_host in seen_calls:
+            self.assertIn("--hostname", cmd)
+            self.assertIn("ghe.corp.internal", cmd)
+            self.assertEqual(gh_host, "ghe.corp.internal")
+
+        # 3. End-to-end custom priority names ["S0", "S1", "S2"] via fixture, library, and CLI
+        tmp = Path(mkdtemp(prefix="kit-prio-"))
+        self.addCleanup(_rmtree_readonly, tmp)
+        cfg_path = tmp / "wf.json"
+        cfg_data = {
+            "version": 1,
+            "priorities": {
+                "order": ["S0", "S1", "S2"],
+                "labels": {
+                    "S0": ["sev/0", "critical"],
+                    "S1": ["sev/1"],
+                    "S2": ["sev/2"],
+                },
+                "wave_priority": "S2",
+            },
+            "branches": {
+                "prefix": "work/",
+                "protected_patterns": ["main", "master", "release/*"],
+            },
+        }
+        cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        loaded_cfg = load_workflow_config(cfg_path)
+        fix_path = tmp / "backlog.json"
+        fix_path.write_text(
+            json.dumps({
+                "version": 1,
+                "source": "fixture",
+                "complete": True,
+                "issues": [
+                    _base_issue(1, "Normal task", labels=["sev/1", "area:api"], milestone={"number": 1, "title": "Phase 1"}),
+                    _base_issue(2, "Urgent task", labels=["sev/0", "area:api"], milestone={"number": 1, "title": "Phase 1"}),
+                    _base_issue(3, "Wave item A", labels=["sev/2", "area:docs"], milestone={"number": 1, "title": "Phase 1"}),
+                    _base_issue(4, "Wave item B", labels=["sev/2", "area:docs"], milestone={"number": 1, "title": "Phase 1"}),
+                ],
+            }),
+            encoding="utf-8",
+        )
+        norm_snap = load_backlog_fixture(fix_path, priority_config=loaded_cfg["priorities"])
+        analysis = analyze_backlog(norm_snap, priority_config=loaded_cfg["priorities"])
+        self.assertEqual(analysis["priority_order"], ["S0", "S1", "S2"])
+        self.assertEqual(analysis["wave_priority"], "S2")
+        self.assertEqual(select_next(analysis)["selected"]["id"], 2)
+        self.assertEqual(select_next(analysis)["selected"]["priority"], "S0")
+        wave = select_wave(analysis)
+        self.assertEqual(wave["status"], "READY")
+        self.assertEqual([i["id"] for i in wave["selected"]], [3, 4])
+
+        cli_next = json.loads(invoke_cli("next", "--fixture", fix_path, "--config", cfg_path).stdout)
+        self.assertEqual(cli_next["selected"]["id"], 2)
+        self.assertEqual(cli_next["selected"]["priority"], "S0")
+        cli_wave = json.loads(invoke_cli("next", "--fixture", fix_path, "--wave", "--config", cfg_path).stdout)
+        self.assertEqual([i["id"] for i in cli_wave["selected"]], [3, 4])
+
+        # 4. Protected branch patterns block Stage 4 implement and validate_run_state
+        st = init_run(
+            [52],
+            mode="named",
+            authorization="implement",
+            designer_id="dev-3",
+            designer_context="ctx-dev-3",
+            author_id="dev-3",
+            author_context="ctx-dev-3",
+            protected_patterns=["main", "master", "release/*"],
+        )
+        advance_stage(st, "select", {"eligible": True})
+        advance_stage(st, "preflight", {
+            "base_sha": "base52",
+            "acceptance_criteria": ["AC1"],
+            "baseline_checks": {"status": "PASS"},
+            "verification_plan": "plan",
+            "plan_digest": "pdig52",
+        })
+        dpkt = {
+            "version": 1,
+            "kind": "design",
+            "issue_ids": [52],
+            "work_refs": ["JIRA-52"],
+            "base_sha": "base52",
+            "plan_sha256": "pdig52",
+            "packet_digest": "dpkt52",
+            "implementer_verdict_excluded": True,
+        }
+        persisted = _persistable_packet_evidence(dpkt)
+        self.assertEqual(persisted["work_refs"], ["JIRA-52"])
+        dres = {
+            "version": 1,
+            "review_kind": "design",
+            "disposition": "approved",
+            "reviewer": {
+                "id": "drev-52",
+                "kind": "independent_agent",
+                "context_id": "ctx-drev-52",
+                "read_only": True,
+                "capabilities": ["review"],
+            },
+            "binding": {"base_sha": "base52", "plan_digest": "pdig52", "packet_digest": "dpkt52"},
+            "findings": [],
+            "read_only_verified": True,
+        }
+        advance_stage(st, "design_review", {"review_result": dres, "review_packet": dpkt})
+        with self.assertRaises(ValueError):
+            advance_stage(st, "implement", {
+                "eligibility_rechecked": True,
+                "branch": "release/2.0",
+                "candidate_digest": "cand52",
+                "verification": {"status": "PASS", "candidate_digest": "cand52"},
+            })
+        advance_stage(st, "implement", {
+            "eligibility_rechecked": True,
+            "branch": "work/52-configurable",
+            "candidate_digest": "cand52",
+            "verification": {"status": "PASS", "candidate_digest": "cand52"},
+        })
+        self.assertTrue(validate_run_state(st)["valid"])
+        bad_st = json.loads(json.dumps(st))
+        bad_st["stages"]["implement"]["branch"] = "release/2.0"
+        self.assertFalse(validate_run_state(bad_st)["valid"])
+
+        # 5. Static CLI invocation checks for decoupled packet, affected+config, and deliver subcommands
+        self.assertTrue(validate_cli_invocation(["packet", "--base", "main", "--criteria", "AC1"])["valid"])
+        self.assertTrue(validate_cli_invocation(["packet", "--base", "main", "--ref", "JIRA-9", "--criteria", "AC1"])["valid"])
+        self.assertTrue(validate_cli_invocation(["review", "verify", "--mode", "affected", "--config", "wf.json"])["valid"])
+        self.assertFalse(validate_cli_invocation(["review", "verify", "--mode", "affected"])["valid"])
+        self.assertFalse(validate_cli_invocation([
+            "deliver", "pr", "--branch", "feat/1", "--head-sha", "abc", "--title", "t", "--body-stdin", "--apply",
+        ])["valid"])
+        self.assertTrue(validate_cli_invocation([
+            "deliver", "pr", "--branch", "feat/1", "--head-sha", "abc", "--title", "t", "--body-stdin", "--github", "--apply",
+        ])["valid"])
+        self.assertFalse(validate_cli_invocation([
+            "deliver", "ci-wait", "--pr", "1", "--head-sha", "abc", "--github", "--max-polls", "0",
+        ])["valid"])
+        self.assertFalse(validate_cli_invocation([
+            "deliver", "ci-wait", "--pr", "1", "--head-sha", "abc", "--github", "--poll-interval", "-1",
+        ])["valid"])

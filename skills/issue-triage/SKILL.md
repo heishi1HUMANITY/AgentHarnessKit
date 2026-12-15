@@ -20,10 +20,10 @@ Before creating any issue, compare the finding against the default branch's rece
 
 Every proposal must satisfy [triage-proposal.schema.json](../../schemas/triage-proposal.schema.json):
 
-- `priority` (`P0`/`P1`/`P2`), `track`, `area`, `milestone` (must exist in the target tracker), `observed_behavior`, `evidence_paths`, `acceptance_criteria`, `prevention_layer` (`representation` → `static_check` → `executable_test` → `bounded_model` → `prose_policy`), and `verification_steps`.
+- `priority` (`P0`/`P1`/`P2` by default, or custom priorities configured via `--config` / [ticket-flow-config.schema.json](../../schemas/ticket-flow-config.schema.json)), `track`, `area` (both preserved in rendered issue bodies and previews), `milestone` (required by default; optional when `milestones.required` is `false`), `observed_behavior`, `evidence_paths`, `acceptance_criteria`, `prevention_layer` (`representation` → `static_check` → `executable_test` → `bounded_model` → `prose_policy`), and `verification_steps`.
 - Separate **technical prerequisites** (`blocked_by` / `blocks`) from **priority preferences** (`priority_preferences`). Never wire a priority preference as a technical blocker.
-- `validate_proposal` rejects missing milestones, self-dependencies, wrong-direction edges (cross-phase reversals or opposing edges), and dependency cycles.
-- For `P2` non-checkpoint proposals, `suggest_p2_group` surfaces up to 3 ready, related, same-phase `P2` peers. Explicit waves must pass `validate_wave_candidate` (2–4 ready, related, non-checkpoint `P2` items only).
+- `validate_proposal` rejects missing milestones (when `milestones.required` is `true`, or whenever an explicit milestone name does not exist), self-dependencies, wrong-direction edges (cross-phase reversals or opposing edges), and dependency cycles.
+- For wave-priority (`P2` by default) non-checkpoint proposals, `suggest_p2_group` surfaces up to 3 ready, related, same-phase peers. Explicit waves must pass `validate_wave_candidate` (2–4 ready, related, non-checkpoint wave-priority items only).
 
 ## 3. Dry-run preview, authorized apply, and read-back
 

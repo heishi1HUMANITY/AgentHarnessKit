@@ -1049,3 +1049,242 @@ class ReviewGateTests(unittest.TestCase):
             res = validate_delivery_verification(dict(base_verif, **bad_override), gate, pkt["head_sha"])
             self.assertFalse(res["valid"], (bad_override, res))
             self.assertEqual(res["reason"], exp_reason, (bad_override, res))
+
+    def test_tracker_free_review_packets_and_non_python_review_verify(self):
+        def _git(cwd, *args):
+            subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, check=True)
+
+        root = Path(mkdtemp(prefix="kit-standalone-rev-"))
+        self.addCleanup(_rmtree_readonly, root)
+        _git(root, "init")
+        _git(root, "checkout", "-b", "main")
+        _git(root, "config", "user.email", "t@example.com")
+        _git(root, "config", "user.name", "Tester")
+        (root / "app.txt").write_text("v1\n", encoding="utf-8")
+        _git(root, "add", "app.txt")
+        _git(root, "commit", "-m", "init")
+        (root / "app.txt").write_text("v2\n", encoding="utf-8")
+        _git(root, "add", "app.txt")
+        _git(root, "commit", "-m", "change")
+
+        out_dir = Path(mkdtemp(prefix="kit-standalone-out-"))
+        self.addCleanup(_rmtree_readonly, out_dir)
+
+        # 1. Tracker-free packet without --issue or --ref
+        pkt_no_ref_path = out_dir / "pkt-free.json"
+        invoke_cli(
+            "packet", "--repo-root", root, "--base", "main",
+            "--criteria", "Standalone change works",
+            "--out", pkt_no_ref_path,
+        )
+        pkt_free = json.loads(pkt_no_ref_path.read_text(encoding="utf-8"))
+        self.assertEqual(pkt_free["issue_ids"], [])
+        self.assertNotIn("work_refs", pkt_free)
+        chk_free = json.loads(invoke_cli("packet-check", "--packet", pkt_no_ref_path, "--repo-root", root, "--base", "main").stdout)
+        self.assertTrue(chk_free["fresh"])
+
+        rev_free = {
+            "version": 1,
+            "review_kind": "implementation",
+            "disposition": "approved",
+            "reviewer": {
+                "id": "rev-free",
+                "kind": "independent_agent",
+                "context_id": "ctx-rev-free",
+                "read_only": True,
+                "capabilities": ["review"],
+            },
+            "binding": {
+                "base_sha": pkt_free["base_sha"],
+                "candidate_digest": pkt_free["candidate_digest"],
+                "packet_digest": pkt_free["packet_digest"],
+                "checks_digest": pkt_free["checks_digest"],
+            },
+            "findings": [],
+            "read_only_verified": True,
+        }
+        rev_free_path = out_dir / "rev-free.json"
+        rev_free_path.write_text(json.dumps(rev_free), encoding="utf-8")
+        val_free = json.loads(
+            invoke_cli(
+                "review", "validate", "--result", rev_free_path, "--packet", pkt_no_ref_path,
+                "--author-id", "author-1", "--author-context", "ctx-a",
+                "--repo-root", root, "--base", "main",
+            ).stdout
+        )
+        self.assertTrue(val_free["passed"])
+
+        # 2. Tracker-neutral --ref work_refs: valid, validated, strict rejection of blank/non-str, tampering detected
+        for bad_refs in ([""], ["   "], [123], "JIRA-1"):
+            with self.assertRaises(ValueError):
+                generate_review_packet(root, acceptance_criteria=["AC"], base_ref="main", work_refs=bad_refs)
+
+        pkt_ref_path = out_dir / "pkt-ref.json"
+        invoke_cli(
+            "packet", "--repo-root", root, "--base", "main",
+            "--ref", "JIRA-42", "--ref", "ENG-7",
+            "--criteria", "External tracker ref works",
+            "--out", pkt_ref_path,
+        )
+        pkt_ref = json.loads(pkt_ref_path.read_text(encoding="utf-8"))
+        self.assertEqual(pkt_ref["issue_ids"], [])
+        self.assertEqual(pkt_ref["work_refs"], ["ENG-7", "JIRA-42"])
+        self.assertTrue(
+            json.loads(invoke_cli("packet-check", "--packet", pkt_ref_path, "--repo-root", root, "--base", "main").stdout)["fresh"]
+        )
+        rev_ref = json.loads(json.dumps(rev_free))
+        rev_ref["binding"]["packet_digest"] = pkt_ref["packet_digest"]
+        self.assertTrue(evaluate_review_gate(rev_ref, pkt_ref, author_id="author-1", author_context="ctx-a", repo_root=root, base_ref="main")["passed"])
+
+        tampered_pkt = json.loads(json.dumps(pkt_ref))
+        tampered_pkt["work_refs"] = ["JIRA-999"]
+        tampered_path = out_dir / "pkt-tampered.json"
+        tampered_path.write_text(json.dumps(tampered_pkt), encoding="utf-8")
+        stale = json.loads(invoke_cli("packet-check", "--packet", tampered_path, "--repo-root", root, "--base", "main", code=1).stdout)
+        self.assertFalse(stale["fresh"])
+        self.assertIn("packet_digest mismatch", stale["reasons"])
+
+        # 3. Auto-detected .agent-harness/verify.py across PASS, all-skipped, zero, build-only, NOT_RUN, malformed
+        gate_dir = root / ".agent-harness"
+        gate_dir.mkdir()
+        verify_script = gate_dir / "verify.py"
+
+        def _write_gate(receipt_obj, exit_code=0):
+            verify_script.write_text(
+                f"import json, sys\nprint(json.dumps({receipt_obj!r}))\nsys.exit({exit_code})\n",
+                encoding="utf-8",
+            )
+
+        _write_gate({
+            "version": 1,
+            "status": "PASS",
+            "results": [{
+                "id": "node-test",
+                "status": "PASS",
+                "tests_discovered": 2,
+                "tests_executed": 2,
+                "tests_skipped": 0,
+                "tests_failed": 0,
+                "tests_errored": 0,
+            }],
+        }, exit_code=0)
+        v_pass = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main").stdout)
+        self.assertEqual(v_pass["status"], "PASS")
+        self.assertEqual(v_pass["reporter"], "harness_verify")
+        self.assertEqual(v_pass["tests_executed"], 2)
+
+        # All-skipped gate receipt -> FAIL / all_tests_skipped
+        _write_gate({
+            "version": 1,
+            "status": "PASS",
+            "results": [{
+                "id": "node-test",
+                "status": "PASS",
+                "tests_discovered": 2,
+                "tests_executed": 0,
+                "tests_skipped": 2,
+                "tests_failed": 0,
+                "tests_errored": 0,
+            }],
+        }, exit_code=0)
+        v_skip = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", code=1).stdout)
+        self.assertEqual(v_skip["status"], "FAIL")
+        self.assertEqual(v_skip["reason"], "all_tests_skipped")
+
+        # Zero discovered -> FAIL / zero_tests_discovered
+        _write_gate({
+            "version": 1,
+            "status": "PASS",
+            "results": [{
+                "id": "node-test",
+                "status": "PASS",
+                "tests_discovered": 0,
+                "tests_executed": 0,
+                "tests_skipped": 0,
+                "tests_failed": 0,
+                "tests_errored": 0,
+            }],
+        }, exit_code=0)
+        v_zero = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", code=1).stdout)
+        self.assertEqual(v_zero["reason"], "zero_tests_discovered")
+
+        # Uncounted build-only gate receipt fails when require_executed_tests=True, passes with --build-only
+        _write_gate({
+            "version": 1,
+            "status": "PASS",
+            "results": [{"id": "build", "status": "PASS"}],
+        }, exit_code=0)
+        v_uncounted = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", code=1).stdout)
+        self.assertEqual(v_uncounted["reason"], "unknown_test_output")
+        v_build_ok = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", "--build-only", code=0).stdout)
+        self.assertEqual(v_build_ok["status"], "PASS")
+        self.assertFalse(v_build_ok["require_executed_tests"])
+
+        # NOT_RUN receipt -> exit 2 NOT_RUN
+        _write_gate({
+            "version": 1,
+            "status": "NOT_RUN",
+            "results": [{"id": "node-test", "status": "NOT_RUN", "reason": "missing_tool"}],
+        }, exit_code=2)
+        v_nr = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", code=2).stdout)
+        self.assertEqual(v_nr["status"], "NOT_RUN")
+        self.assertEqual(v_nr["reason"], "missing_tool")
+
+        # Receipt invariant violations: missing_mandatory_ids, scope_mismatch, bool count, empty results
+        for bad_receipt in (
+            {"version": 1, "status": "PASS", "results": [{"id": "t", "status": "PASS", "tests_discovered": 1, "tests_executed": 1}], "missing_mandatory_ids": ["lint"]},
+            {"version": 1, "status": "PASS", "results": [{"id": "t", "status": "PASS", "tests_discovered": 1, "tests_executed": 1}], "scope_mismatch": True},
+            {"version": 1, "status": "PASS", "results": [{"id": "t", "status": "PASS", "tests_discovered": True, "tests_executed": 1}]},
+            {"version": 1, "status": "PASS", "results": []},
+        ):
+            _write_gate(bad_receipt, exit_code=0)
+            v_bad = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", code=1).stdout)
+            self.assertEqual(v_bad["status"], "FAIL", bad_receipt)
+
+        # 4. Configured verification.command & affected_command via --config
+        cfg_only_full = out_dir / "wf-full.json"
+        cfg_only_full.write_text(
+            json.dumps({
+                "version": 1,
+                "verification": {
+                    "command": ["{python}", "-c", "print('test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')"],
+                },
+            }),
+            encoding="utf-8",
+        )
+        v_cfg_full = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", "--config", cfg_only_full).stdout)
+        self.assertEqual(v_cfg_full["status"], "PASS")
+        self.assertEqual(v_cfg_full["reporter"], "cargo_test")
+        self.assertEqual(v_cfg_full["tests_executed"], 3)
+
+        # --mode affected without affected_command must fail closed (never silently run full command)
+        invoke_cli("review", "verify", "--repo-root", root, "--base", "main", "--mode", "affected", "--config", cfg_only_full, code=1)
+
+        cfg_aff = out_dir / "wf-aff.json"
+        cfg_aff.write_text(
+            json.dumps({
+                "version": 1,
+                "verification": {
+                    "affected_command": ["{python}", "-c", "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')"],
+                },
+            }),
+            encoding="utf-8",
+        )
+        v_cfg_aff = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main", "--mode", "affected", "--config", cfg_aff).stdout)
+        self.assertEqual(v_cfg_aff["status"], "PASS")
+        self.assertEqual(v_cfg_aff["tests_executed"], 1)
+
+        # 5. Auto-discovered .agent-harness/ticket-flow.json overrides .agent-harness/verify.py cleanly
+        (gate_dir / "ticket-flow.json").write_text(
+            json.dumps({
+                "version": 1,
+                "verification": {
+                    "command": ["{python}", "-c", "print('test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')"],
+                },
+            }),
+            encoding="utf-8",
+        )
+        v_autodisc = json.loads(invoke_cli("review", "verify", "--repo-root", root, "--base", "main").stdout)
+        self.assertEqual(v_autodisc["status"], "PASS")
+        self.assertEqual(v_autodisc["reporter"], "cargo_test")
+        self.assertEqual(v_autodisc["tests_executed"], 4)

@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
+
+from tools.workflow_config import validate_hostname
 
 BOARD_MODES = ("disabled", "issue_pr_fallback", "github_projects")
 CANONICAL_STATES = ("todo", "in_progress", "done")
@@ -160,10 +163,11 @@ class GitHubProjectsBoardAdapter:
     }
     """
 
-    def __init__(self, project_config, repo=None, runner=None):
+    def __init__(self, project_config, repo=None, runner=None, host=None):
         self.cfg = project_config
         self.repo = repo
         self.runner = runner
+        self.host = validate_hostname(host, "host") if host else None
 
     def _graphql(self, query, variables):
         if self.runner:
@@ -174,12 +178,17 @@ class GitHubProjectsBoardAdapter:
                     raise PermissionError(msg)
                 raise RuntimeError(msg)
             return payload.get("data", {}) if isinstance(payload, dict) else {}
-        cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+        cmd = ["gh", "api", "graphql"]
+        env = dict(os.environ)
+        if self.host and self.host != "github.com":
+            cmd.extend(["--hostname", self.host])
+            env["GH_HOST"] = self.host
+        cmd.extend(["-f", f"query={query}"])
         for k, v in variables.items():
             if v is None:
                 continue
             cmd.extend(["-F" if isinstance(v, int) else "-f", f"{k}={v}"])
-        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30, env=env)
         if proc.returncode != 0:
             err = proc.stderr.strip()
             if "permission" in err.lower() or "forbidden" in err.lower() or "403" in err or "scope" in err.lower():
@@ -305,6 +314,7 @@ def sync_board_status(
     issue_closed=False,
     apply=False,
     repo=None,
+    host=None,
 ):
     """Synchronize an issue's Kanban status with dry-run, concurrent-claim, and error guards."""
     cfg = validate_board_config(config)
@@ -325,7 +335,7 @@ def sync_board_status(
         }
 
     if adapter is None and mode == "github_projects" and apply:
-        adapter = GitHubProjectsBoardAdapter(cfg["project"], repo=repo)
+        adapter = GitHubProjectsBoardAdapter(cfg["project"], repo=repo, host=host)
 
     try:
         current_item = adapter.get_item(issue_id) if adapter else None
@@ -442,7 +452,7 @@ def sync_board_status(
         }
 
 
-def reconcile_aborted_work(config, issue_id, actor, adapter=None, apply=False, repo=None):
+def reconcile_aborted_work(config, issue_id, actor, adapter=None, apply=False, repo=None, host=None):
     """Return aborted in-progress work back to todo only if owned by actor."""
     cfg = validate_board_config(config)
     mode = cfg["mode"]
@@ -450,7 +460,7 @@ def reconcile_aborted_work(config, issue_id, actor, adapter=None, apply=False, r
         return {"status": "DISABLED", "issue_id": int(issue_id), "incomplete": False, "mutated": False}
 
     if adapter is None and mode == "github_projects" and apply:
-        adapter = GitHubProjectsBoardAdapter(cfg["project"], repo=repo)
+        adapter = GitHubProjectsBoardAdapter(cfg["project"], repo=repo, host=host)
 
     try:
         current_item = adapter.get_item(issue_id) if adapter else None
@@ -477,4 +487,5 @@ def reconcile_aborted_work(config, issue_id, actor, adapter=None, apply=False, r
         adapter=adapter,
         apply=apply,
         repo=repo,
+        host=host,
     )

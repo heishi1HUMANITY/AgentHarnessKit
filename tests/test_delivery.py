@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 import unittest
+from unittest import mock
 
 from tools.board import InMemoryBoardAdapter
 from tools.delivery import (
@@ -17,10 +18,12 @@ from tools.delivery import (
     check_git_preflight,
     create_scoped_branch,
     execute_authorized_merge,
+    normalize_ci_check_status,
     prepare_or_open_pr,
     render_pr_body,
     safe_post_merge_cleanup,
     stage_intended_paths,
+    validate_pr_body_text,
     wait_for_required_ci,
 )
 from tools.review_gate import evaluate_review_gate
@@ -29,9 +32,10 @@ from tools.review_packet import generate_review_packet
 KIT = Path(__file__).resolve().parents[1]
 
 
-def invoke_cli(*args, code=0):
+def invoke_cli(*args, code=0, input_text=None):
     result = subprocess.run(
         [sys.executable, "-X", "utf8", str(KIT / "tools/ticket_flow.py"), *map(str, args)],
+        input=input_text,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -593,3 +597,246 @@ class DeliveryTests(unittest.TestCase):
         ])
         with self.assertRaises(HeadShaMismatchError):
             gh5.merge_pr(7, "sha-a")
+
+    def test_complete_deliver_cli_control_char_safety_ci_normalization_and_remote_pruning(self):
+        bare, work = self._make_repo_with_remote()
+        out_dir = Path(mkdtemp(prefix="kit-deliv-cli-"))
+        self.addCleanup(_rmtree_readonly, out_dir)
+
+        wf_cfg_path = out_dir / "wf.json"
+        wf_cfg_path.write_text(
+            json.dumps({
+                "version": 1,
+                "branches": {
+                    "prefix": "work/ticket-",
+                    "protected_patterns": ["main", "master", "release/*"],
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        # 1. deliver branch: rejects without --design-approved, rejects protected pattern, creates custom prefix branch
+        invoke_cli("deliver", "branch", "--repo-root", work, "--issue", "52", "--slug", "cli", code=1)
+        invoke_cli(
+            "deliver", "branch", "--repo-root", work, "--issue", "52", "--slug", "v1",
+            "--prefix", "release/", "--config", wf_cfg_path, "--design-approved", code=1,
+        )
+        br_res = json.loads(
+            invoke_cli(
+                "deliver", "branch", "--repo-root", work, "--issue", "52", "--slug", "cli",
+                "--config", wf_cfg_path, "--design-approved",
+            ).stdout
+        )
+        branch = br_res["branch"]
+        self.assertEqual(branch, "work/ticket-52-cli")
+
+        # 2. deliver stage: stages intended file while preserving unrelated dirty file
+        (work / "feature.py").write_text("x = 52\n", encoding="utf-8")
+        (work / "local_scratch.txt").write_text("keep me\n", encoding="utf-8")
+        st_res = json.loads(invoke_cli("deliver", "stage", "--repo-root", work, "--path", "feature.py").stdout)
+        self.assertEqual(st_res["staged"], ["feature.py"])
+        self.assertIn("local_scratch.txt", st_res["preserved_unstaged"])
+        _git(work, "commit", "-m", "feat(#52): add feature")
+        (work / "local_scratch.txt").unlink()
+        head_sha = _git(work, "rev-parse", "HEAD")
+
+        # 3. deliver pr-body --out + deliver pr (--body-file, --body-stdin, control-char rejection even on PREVIEW)
+        body_path = out_dir / "pr-body.md"
+        invoke_cli("deliver", "pr-body", "--issue", "52", "--criteria", "AC1 verified", "--out", body_path)
+        body_text = body_path.read_text(encoding="utf-8")
+        self.assertIn("Closes #52", body_text)
+
+        # Control-char corrupted body (simulating PowerShell `b / `0 / `a / ESC) rejected BEFORE preview
+        for bad_ch in ("\x08", "\x00", "\x07", "\x1b"):
+            bad_body = f"Closes #52\n\nCorrupt {bad_ch} text\n"
+            with self.assertRaises(ValueError):
+                validate_pr_body_text(bad_body)
+            with self.assertRaises(ValueError):
+                prepare_or_open_pr(None, branch, "main", head_sha, "Fix #52", bad_body, apply=False)
+            invoke_cli(
+                "deliver", "pr", "--branch", branch, "--base", "main", "--head-sha", head_sha,
+                "--title", "Fix #52", "--body-stdin",
+                code=1, input_text=bad_body,
+            )
+
+        # Preview via --body-stdin succeeds with 0 mutations
+        prev = json.loads(
+            invoke_cli(
+                "deliver", "pr", "--branch", branch, "--base", "main", "--head-sha", head_sha,
+                "--title", "Fix #52", "--body-stdin",
+                input_text=body_text,
+            ).stdout
+        )
+        self.assertEqual(prev["status"], "PREVIEW")
+        self.assertFalse(prev["mutated"])
+
+        # Apply via --delivery-fixture creates PR, retry reuses it
+        deliv_fix = out_dir / "delivery-fixture.json"
+        deliv_fix.write_text(json.dumps({"issues": {"52": {"id": 52, "state": "OPEN"}}, "prs": {}}), encoding="utf-8")
+        created = json.loads(
+            invoke_cli(
+                "deliver", "pr", "--branch", branch, "--base", "main", "--head-sha", head_sha,
+                "--title", "Fix #52", "--body-file", body_path,
+                "--delivery-fixture", deliv_fix, "--fixture-out", deliv_fix, "--apply",
+            ).stdout
+        )
+        self.assertEqual(created["status"], "CREATED")
+        pr_num = created["number"]
+        reused = json.loads(
+            invoke_cli(
+                "deliver", "pr", "--branch", branch, "--base", "main", "--head-sha", head_sha,
+                "--title", "Fix #52", "--body-file", "-",
+                "--delivery-fixture", deliv_fix, "--fixture-out", deliv_fix, "--apply",
+                input_text=body_text,
+            ).stdout
+        )
+        self.assertEqual(reused["status"], "REUSED")
+        self.assertEqual(reused["number"], pr_num)
+
+        # GitHubDeliveryAdapter.create_pr passes --body-file - over stdin & respects GHES host
+        gh_calls = []
+
+        def fake_gh_run(cmd, **kwargs):
+            gh_calls.append((cmd, kwargs.get("input"), kwargs.get("env", {}).get("GH_HOST")))
+            if cmd[:3] == ["gh", "pr", "create"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="https://ghe.example.internal/org/repo/pull/7\n", stderr="")
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=json.dumps({
+                        "number": 7,
+                        "url": "https://ghe.example.internal/org/repo/pull/7",
+                        "headRefOid": head_sha,
+                        "statusCheckRollup": [
+                            {"name": "build", "status": "COMPLETED", "conclusion": "ACTION_REQUIRED"},
+                            {"name": "lint", "status": "IN_PROGRESS", "conclusion": ""},
+                            {"context": "ci/legacy", "state": "SUCCESS"},
+                        ],
+                    }),
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected gh command: {cmd}")
+
+        with mock.patch("tools.delivery.subprocess.run", side_effect=fake_gh_run):
+            gh_ad = GitHubDeliveryAdapter("org/repo", host="ghe.example.internal")
+            gh_created = gh_ad.create_pr(branch, "main", head_sha, "Fix #52", body_text)
+            self.assertEqual(gh_created["number"], 7)
+            ci_snap = gh_ad.read_ci_status(7)
+
+        self.assertIn("--body-file", gh_calls[0][0])
+        self.assertIn("-", gh_calls[0][0])
+        self.assertNotIn("--body", gh_calls[0][0])
+        self.assertEqual(gh_calls[0][1], body_text)
+        self.assertIn("ghe.example.internal/org/repo", gh_calls[0][0])
+        self.assertEqual(gh_calls[0][2], "ghe.example.internal")
+        self.assertEqual(ci_snap["checks"], [
+            {"name": "build", "status": "FAIL"},
+            {"name": "lint", "status": "PENDING"},
+            {"name": "ci/legacy", "status": "PASS"},
+        ])
+        for bad_state in ("ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
+            self.assertEqual(normalize_ci_check_status("COMPLETED", bad_state), "FAIL")
+        for pend_state in ("IN_PROGRESS", "QUEUED", "WAITING", "REQUESTED", "EXPECTED"):
+            self.assertEqual(normalize_ci_check_status(pend_state), "PENDING")
+
+        # 4. deliver ci-wait CLI exit codes (0 PASS, 2 PENDING, 1 FAIL)
+        ci_fail_fix = out_dir / "ci-fail.json"
+        ci_fail_fix.write_text(json.dumps({"head_sha": head_sha, "checks": [{"name": "ci", "status": "STARTUP_FAILURE"}]}), encoding="utf-8")
+        res_fail = json.loads(invoke_cli("deliver", "ci-wait", "--pr", pr_num, "--head-sha", head_sha, "--ci-fixture", ci_fail_fix, code=1).stdout)
+        self.assertEqual(res_fail["status"], "FAIL")
+
+        ci_pend_fix = out_dir / "ci-pend.json"
+        ci_pend_fix.write_text(json.dumps({"head_sha": head_sha, "checks": [{"name": "ci", "status": "QUEUED"}]}), encoding="utf-8")
+        res_pend = json.loads(invoke_cli("deliver", "ci-wait", "--pr", pr_num, "--head-sha", head_sha, "--max-polls", "2", "--ci-fixture", ci_pend_fix, code=2).stdout)
+        self.assertEqual(res_pend["status"], "PENDING")
+
+        ci_pass_fix = out_dir / "ci-pass.json"
+        ci_pass_fix.write_text(json.dumps([
+            {"head_sha": head_sha, "checks": [{"name": "ci", "status": "IN_PROGRESS"}]},
+            {"head_sha": head_sha, "checks": [{"name": "ci", "status": "SUCCESS"}]},
+        ]), encoding="utf-8")
+        ci_out = out_dir / "ci-result.json"
+        invoke_cli(
+            "deliver", "ci-wait", "--pr", pr_num, "--head-sha", head_sha,
+            "--required-check", "ci", "--ci-fixture", ci_pass_fix, "--out", ci_out, code=0,
+        )
+        ci_res = json.loads(ci_out.read_text(encoding="utf-8"))
+        self.assertEqual(ci_res["status"], "PASS")
+
+        # 5. deliver merge CLI exit codes (2 BLOCKED without merge auth, 0 MERGED_AND_CLOSED with merge auth)
+        pkt = generate_review_packet(work, [52], ["AC1"], kind="implementation", base_ref="main", checks={"status": "PASS", "results": []})
+        approval = self._approve_packet(work, pkt)
+        verif = {
+            "mode": "full",
+            "status": "PASS",
+            "exit_code": 0,
+            "base_sha": pkt["base_sha"],
+            "head_sha": head_sha,
+            "working_tree_dirty": False,
+            "candidate_tree_digest": pkt["candidate_tree_digest"],
+            "candidate_digest": pkt["candidate_digest"],
+        }
+        appr_path = out_dir / "approval.json"
+        verif_path = out_dir / "verif.json"
+        appr_path.write_text(json.dumps(approval), encoding="utf-8")
+        verif_path.write_text(json.dumps(verif), encoding="utf-8")
+
+        blocked = json.loads(
+            invoke_cli(
+                "deliver", "merge", "--pr", pr_num, "--head-sha", head_sha,
+                "--approval", appr_path, "--verification", verif_path, "--ci-result", ci_out,
+                "--authorization", "implement", "--issue", "52", "--required-check", "ci",
+                "--repo-root", work, "--delivery-fixture", deliv_fix, code=2,
+            ).stdout
+        )
+        self.assertEqual(blocked["status"], "BLOCKED")
+        self.assertEqual(blocked["reason"], "merge_authority_required")
+
+        merge_out = out_dir / "merge-result.json"
+        invoke_cli(
+            "deliver", "merge", "--pr", pr_num, "--head-sha", head_sha,
+            "--approval", appr_path, "--verification", verif_path, "--ci-result", ci_out,
+            "--authorization", "merge", "--issue", "52", "--required-check", "ci",
+            "--repo-root", work, "--delivery-fixture", deliv_fix, "--fixture-out", deliv_fix,
+            "--out", merge_out, code=0,
+        )
+        merge_res = json.loads(merge_out.read_text(encoding="utf-8"))
+        self.assertEqual(merge_res["status"], "MERGED_AND_CLOSED")
+
+        # 6. deliver cleanup --apply runs git fetch --prune, prunes deleted remote refs, refuses protected branch
+        _git(work, "push", "origin", f"{branch}:main")
+        _git(work, "push", "origin", f"{branch}:refs/heads/feat/stale-remote")
+        _git(work, "fetch", "origin")
+        self.assertIn("origin/feat/stale-remote", _git(work, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"))
+        # Delete the remote branch directly on the bare remote so local origin/feat/stale-remote becomes stale
+        _git(bare, "branch", "-D", "feat/stale-remote")
+
+        # Attempting cleanup on a protected branch returns exit 1 with reason protected_branch while still pruning
+        _git(work, "branch", "release/v1", "main")
+        prot_clean = json.loads(
+            invoke_cli(
+                "deliver", "cleanup", "--repo-root", work, "--base", "main",
+                "--branch", "release/v1", "--owned", "release/v1",
+                "--merge-result", merge_out, "--config", wf_cfg_path, "--apply",
+                code=1,
+            ).stdout
+        )
+        self.assertTrue(prot_clean["base_synced"])
+        self.assertTrue(prot_clean["remote_pruned"])
+        self.assertIn("origin/feat/stale-remote", prot_clean["pruned_remote_refs"])
+        self.assertEqual(prot_clean["deleted_branches"], [])
+        self.assertEqual(prot_clean["skipped"][0]["reason"], "protected_branch")
+        self.assertNotIn("origin/feat/stale-remote", _git(work, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"))
+
+        # Cleanup on owned merged feature branch deletes it cleanly with exit 0
+        ok_clean = json.loads(
+            invoke_cli(
+                "deliver", "cleanup", "--repo-root", work, "--base", "main",
+                "--branch", branch, "--owned", branch,
+                "--merge-result", merge_out, "--config", wf_cfg_path, "--apply",
+                code=0,
+            ).stdout
+        )
+        self.assertTrue(ok_clean["base_synced"])
+        self.assertTrue(ok_clean["remote_pruned"])
+        self.assertEqual(ok_clean["deleted_branches"], [branch])

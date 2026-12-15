@@ -4,16 +4,25 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import subprocess
 
 from tools.backlog import (
     DEFAULT_PHASE_ORDER,
     analyze_backlog,
+    detect_github_remote,
     detect_github_repo,
     fetch_github_backlog,
     normalize_snapshot,
     resolve_phase_rank,
+)
+from tools.workflow_config import (
+    DEFAULT_GITHUB_HOSTS,
+    DEFAULT_WORKFLOW_CONFIG,
+    validate_hostname,
+    validate_priority_config,
+    validate_workflow_config,
 )
 
 PREVENTION_LAYERS = (
@@ -24,6 +33,20 @@ PREVENTION_LAYERS = (
     "prose_policy",
 )
 VALID_PRIORITIES = ("P0", "P1", "P2")
+
+
+def _effective_config(workflow_config=None):
+    if workflow_config is None:
+        return copy.deepcopy(DEFAULT_WORKFLOW_CONFIG)
+    return validate_workflow_config(workflow_config)
+
+
+def _canonical_priority(raw_priority, priority_config=None):
+    if not isinstance(raw_priority, str) or not raw_priority.strip():
+        return None
+    norm = validate_priority_config(priority_config)
+    by_upper = {name.upper(): name for name in norm["order"]}
+    return by_upper.get(raw_priority.strip().upper())
 
 
 def _canonical_hash(obj):
@@ -43,11 +66,19 @@ def compute_idempotency_key(proposal):
 
 
 def render_issue_body(proposal, idempotency_key=None):
-    """Render a structured issue body including acceptance criteria, layer, and idempotency marker."""
+    """Render a structured issue body preserving track, area, acceptance criteria, layer, and idempotency marker."""
     key = idempotency_key or compute_idempotency_key(proposal)
     lines = []
     if proposal.get("parent"):
         lines.append(f"Parent: #{proposal['parent']}")
+        lines.append("")
+    track = str(proposal.get("track", "")).strip()
+    area = str(proposal.get("area", "")).strip()
+    if track or area:
+        if track:
+            lines.append(f"- Track: `{track}`")
+        if area:
+            lines.append(f"- Area: `{area}`")
         lines.append("")
     lines.append("## Observed behavior")
     lines.append(proposal["observed_behavior"].strip())
@@ -165,14 +196,19 @@ def _build_synthetic_backlog(proposal, resolved_ms, context, temp_id):
     return snap, target_id
 
 
-def suggest_p2_group(proposal, context):
-    """Suggest ready, related, non-checkpoint P2 peers for an explicit P2 wave."""
-    if proposal.get("priority") != "P2" or proposal.get("is_checkpoint"):
+def suggest_p2_group(proposal, context, workflow_config=None):
+    """Suggest ready, related, non-checkpoint wave-priority peers for an explicit wave."""
+    cfg = _effective_config(workflow_config)
+    prio_cfg = cfg["priorities"]
+    wave_priority = prio_cfg.get("wave_priority")
+    canon_prio = _canonical_priority(proposal.get("priority"), prio_cfg)
+    if not wave_priority or canon_prio != wave_priority or proposal.get("is_checkpoint"):
         return []
     backlog = context.get("backlog")
     if not backlog:
         return []
-    analysis = analyze_backlog(backlog, phase_order=context.get("phase_order"))
+    eff_phase_order = context.get("phase_order") or (cfg["phase_order"] if workflow_config is not None else None)
+    analysis = analyze_backlog(backlog, phase_order=eff_phase_order, priority_config=prio_cfg)
     if analysis["status"] != "OK":
         return []
     resolved_ms = _resolve_milestone(proposal.get("milestone"), context.get("milestones", []))
@@ -187,24 +223,34 @@ def suggest_p2_group(proposal, context):
         return []
     peers = []
     for item in analysis["ready"]:
-        if item["priority"] == "P2" and not item["is_checkpoint"]:
+        if item["priority"] == wave_priority and not item["is_checkpoint"]:
             if item["phase_rank"] == prop_phase and (item.get("group") or "").lower() == prop_group:
                 peers.append({"id": item["id"], "title": item["title"]})
     return peers[:3]
 
 
-def validate_proposal(proposal, context):
-    """Validate proposal fields, milestone, dependency direction, and cycle safety."""
+def validate_proposal(proposal, context, workflow_config=None):
+    """Validate proposal fields, milestone policy, priority config, dependency direction, and cycle safety."""
     errors = []
     if not isinstance(proposal, dict) or proposal.get("version") != 1:
         return {"valid": False, "errors": ["Proposal must be a JSON object with version 1."]}
+
+    cfg = _effective_config(workflow_config)
+    prio_cfg = cfg["priorities"]
+    if workflow_config is not None:
+        milestones_required = cfg["milestones"]["required"]
+    elif "milestones_required" in context:
+        milestones_required = bool(context["milestones_required"])
+    else:
+        milestones_required = True
 
     for field in ("title", "track", "area", "observed_behavior"):
         val = proposal.get(field)
         if not isinstance(val, str) or not val.strip():
             errors.append(f"Missing or empty '{field}'.")
-    if proposal.get("priority") not in VALID_PRIORITIES:
-        errors.append("priority must be one of P0, P1, P2.")
+    canon_prio = _canonical_priority(proposal.get("priority"), prio_cfg)
+    if canon_prio is None:
+        errors.append(f"priority must be one of {', '.join(prio_cfg['order'])}.")
     if proposal.get("prevention_layer") not in PREVENTION_LAYERS:
         errors.append("Invalid prevention_layer.")
     for list_field in ("evidence_paths", "acceptance_criteria", "verification_steps"):
@@ -213,8 +259,12 @@ def validate_proposal(proposal, context):
             errors.append(f"{list_field} must be a non-empty list of strings.")
 
     milestones = context.get("milestones", [])
-    resolved_ms = _resolve_milestone(proposal.get("milestone"), milestones)
-    if resolved_ms is None:
+    raw_ms = proposal.get("milestone")
+    has_explicit_ms = raw_ms is not None and (not isinstance(raw_ms, str) or bool(raw_ms.strip()))
+    resolved_ms = _resolve_milestone(raw_ms, milestones) if has_explicit_ms else None
+    if has_explicit_ms and resolved_ms is None:
+        errors.append("missing_milestone: milestone is missing or does not exist in tracker context.")
+    elif not has_explicit_ms and milestones_required:
         errors.append("missing_milestone: milestone is missing or does not exist in tracker context.")
 
     blocked_by = list(proposal.get("blocked_by") or [])
@@ -232,8 +282,9 @@ def validate_proposal(proposal, context):
 
     # Check direction against existing graph & phase order
     existing_issues = {item["id"]: item for item in context.get("issues", [])}
-    phase_order = list(context.get("phase_order") or DEFAULT_PHASE_ORDER)
-    using_default = context.get("phase_order") is None
+    eff_phase_order = context.get("phase_order") or (cfg["phase_order"] if workflow_config is not None else None)
+    phase_order = list(eff_phase_order or DEFAULT_PHASE_ORDER)
+    using_default = eff_phase_order is None
     prop_phase, _ = resolve_phase_rank(
         {"milestone": resolved_ms, "title": proposal.get("title", ""), "labels": proposal.get("labels", [])},
         phase_order,
@@ -263,8 +314,10 @@ def validate_proposal(proposal, context):
 
     if not errors:
         max_id = max(existing_issues.keys(), default=0)
-        syn_snap, _ = _build_synthetic_backlog(proposal, resolved_ms, context, max_id + 1000)
-        analysis = analyze_backlog(syn_snap, phase_order=context.get("phase_order"))
+        syn_prop = dict(proposal)
+        syn_prop["priority"] = canon_prio
+        syn_snap, _ = _build_synthetic_backlog(syn_prop, resolved_ms, context, max_id + 1000)
+        analysis = analyze_backlog(syn_snap, phase_order=eff_phase_order, priority_config=prio_cfg)
         if analysis["status"] == "INVALID_GRAPH":
             errors.append(f"cycle_detected: dependency wiring creates cycle(s): {analysis['cycles']}")
         elif analysis["status"] == "INCOMPLETE_DATA":
@@ -275,7 +328,7 @@ def validate_proposal(proposal, context):
         "errors": errors,
         "resolved_milestone": resolved_ms,
         "idempotency_key": compute_idempotency_key(proposal),
-        "p2_group_suggestions": suggest_p2_group(proposal, context),
+        "p2_group_suggestions": suggest_p2_group(proposal, context, workflow_config=workflow_config),
     }
 
 
@@ -378,11 +431,17 @@ def assess_finding(proposal, context):
     }
 
 
-def validate_wave_candidate(issue_ids, analysis):
-    """Validate that an explicit wave contains 2-4 ready, related, non-checkpoint P2 issues."""
+def validate_wave_candidate(issue_ids, analysis, workflow_config=None):
+    """Validate that an explicit wave contains 2-4 ready, related, non-checkpoint wave-priority issues."""
     reasons = []
     if analysis.get("status") != "OK":
         return {"valid": False, "reasons": [f"Backlog analysis not OK: {analysis.get('status')}"], "issues": []}
+    if workflow_config is not None:
+        target_prio = _effective_config(workflow_config)["priorities"].get("wave_priority")
+    else:
+        target_prio = analysis.get("wave_priority", "P2")
+    if not target_prio:
+        return {"valid": False, "reasons": ["Wave delivery is disabled by workflow priority configuration."], "issues": []}
     if len(issue_ids) < 2 or len(issue_ids) > 4:
         reasons.append(f"Wave must contain 2-4 issues (got {len(issue_ids)}).")
     if len(set(issue_ids)) != len(issue_ids):
@@ -401,8 +460,8 @@ def validate_wave_candidate(issue_ids, analysis):
             reasons.append(f"Issue #{issue_id} is not READY ({item['eligibility']}).")
         if item["is_checkpoint"]:
             reasons.append(f"Issue #{issue_id} is a checkpoint and cannot join a wave.")
-        if item["priority"] != "P2":
-            reasons.append(f"Issue #{issue_id} has priority {item['priority']}; waves allow P2 only.")
+        if item["priority"] != target_prio:
+            reasons.append(f"Issue #{issue_id} has priority {item['priority']}; waves allow {target_prio} only.")
         phases.add(item["phase_rank"])
         if not item.get("group"):
             reasons.append(f"Issue #{issue_id} has no group/area for relatedness check.")
@@ -417,9 +476,9 @@ def validate_wave_candidate(issue_ids, analysis):
     return {"valid": len(reasons) == 0, "reasons": reasons, "issues": [i["id"] for i in selected]}
 
 
-def evaluate_unlocks_after_close(snapshot, closed_issue_id, phase_order=None):
+def evaluate_unlocks_after_close(snapshot, closed_issue_id, phase_order=None, priority_config=None):
     """Determine which downstream issues become newly ready when closed_issue_id is closed."""
-    before = analyze_backlog(snapshot, phase_order=phase_order)
+    before = analyze_backlog(snapshot, phase_order=phase_order, priority_config=priority_config)
     if before["status"] != "OK":
         return {"status": before["status"], "newly_unlocked": []}
     before_ready = {item["id"] for item in before["ready"]}
@@ -433,7 +492,7 @@ def evaluate_unlocks_after_close(snapshot, closed_issue_id, phase_order=None):
     if not found:
         raise ValueError(f"Issue #{closed_issue_id} not found in snapshot.")
 
-    after = analyze_backlog(updated, phase_order=phase_order)
+    after = analyze_backlog(updated, phase_order=phase_order, priority_config=priority_config)
     if after["status"] != "OK":
         return {"status": after["status"], "newly_unlocked": []}
     after_ready = {item["id"] for item in after["ready"]}
@@ -445,9 +504,15 @@ def evaluate_unlocks_after_close(snapshot, closed_issue_id, phase_order=None):
     }
 
 
-def _desired_labels(proposal):
+def _desired_labels(proposal, workflow_config=None):
+    cfg = _effective_config(workflow_config)
+    prio_cfg = cfg["priorities"]
     labels = set(proposal.get("labels") or [])
-    labels.add(f"priority:{proposal['priority'].lower()}")
+    canon = _canonical_priority(proposal.get("priority"), prio_cfg)
+    if canon is not None and canon in prio_cfg["labels"] and prio_cfg["labels"][canon]:
+        labels.add(prio_cfg["labels"][canon][0])
+    elif proposal.get("priority"):
+        labels.add(f"priority:{str(proposal['priority']).lower()}")
     if proposal.get("track"):
         labels.add(proposal["track"])
     if proposal.get("is_checkpoint"):
@@ -455,9 +520,9 @@ def _desired_labels(proposal):
     return sorted(labels)
 
 
-def plan_triage_operations(proposal, context):
+def plan_triage_operations(proposal, context, workflow_config=None):
     """Build a read-only preview of tracker operations without mutating anything."""
-    validation = validate_proposal(proposal, context)
+    validation = validate_proposal(proposal, context, workflow_config=workflow_config)
     if not validation["valid"]:
         return {
             "status": "INVALID",
@@ -488,10 +553,13 @@ def plan_triage_operations(proposal, context):
             "op": "create_issue",
             "title": eff_proposal["title"],
             "body": body,
+            "track": eff_proposal.get("track"),
+            "area": eff_proposal.get("area"),
             "idempotency_key": key,
         })
-    ops.append({"op": "merge_labels", "labels": _desired_labels(eff_proposal)})
-    ops.append({"op": "set_milestone", "milestone": validation["resolved_milestone"]})
+    ops.append({"op": "merge_labels", "labels": _desired_labels(eff_proposal, workflow_config=workflow_config)})
+    if validation["resolved_milestone"] is not None:
+        ops.append({"op": "set_milestone", "milestone": validation["resolved_milestone"]})
     if eff_proposal.get("parent"):
         ops.append({"op": "attach_sub_issue", "parent_id": eff_proposal["parent"]})
     for prereq in eff_proposal.get("blocked_by") or []:
@@ -505,6 +573,8 @@ def plan_triage_operations(proposal, context):
         "errors": [],
         "assessment": assessment,
         "idempotency_key": key,
+        "track": eff_proposal.get("track"),
+        "area": eff_proposal.get("area"),
         "p2_group_suggestions": validation["p2_group_suggestions"],
         "operations": ops,
     }
@@ -585,7 +655,7 @@ class InMemoryTrackerAdapter:
             deps.append(blocker_id)
         self.mutation_log.append(("add_blocked_by", issue_id, blocker_id))
 
-    def snapshot(self):
+    def snapshot(self, priority_config=None):
         return normalize_snapshot({
             "version": 1,
             "source": "fixture",
@@ -603,22 +673,37 @@ class InMemoryTrackerAdapter:
                 }
                 for item in self.issues.values()
             ],
-        })
+        }, priority_config=priority_config)
 
 
 class GitHubTrackerAdapter:
-    """GitHub CLI adapter for authorized issue creation, wiring, and read-back."""
+    """GitHub/GHES CLI adapter for authorized issue creation, wiring, and read-back."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, host=None, priority_config=None):
         self.repo = repo
+        self.host = validate_hostname(host, "host") if host else None
+        self.priority_config = priority_config
 
-    def _gh(self, args):
+    def _gh_env(self):
+        env = dict(os.environ)
+        if self.host and self.host != "github.com":
+            env["GH_HOST"] = self.host
+        return env
+
+    def _with_host_args(self, args):
+        if args and args[0] == "api" and self.host and self.host != "github.com":
+            return ["api", "--hostname", self.host, *args[1:]]
+        return list(args)
+
+    def _gh(self, args, input_text=None):
         proc = subprocess.run(
-            ["gh", *args],
+            ["gh", *self._with_host_args(args)],
+            input=input_text,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            env=self._gh_env(),
         )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"gh failed: {args}")
@@ -672,22 +757,21 @@ class GitHubTrackerAdapter:
         }
 
     def create_issue(self, title, body, idempotency_key):
-        raw = self._gh([
-            "api", "--method", "POST", f"repos/{self.repo}/issues",
-            "-f", f"title={title}", "-f", f"body={body}",
-        ])
+        payload = json.dumps({"title": title, "body": body})
+        raw = self._gh(
+            ["api", "--method", "POST", f"repos/{self.repo}/issues", "--input", "-"],
+            input_text=payload,
+        )
         return json.loads(raw)["number"]
 
     def merge_labels(self, issue_id, labels):
         existing = self.get_issue(issue_id)["labels"]
         merged = sorted(set(existing) | set(labels))
         payload = json.dumps({"labels": merged})
-        proc = subprocess.run(
-            ["gh", "api", "--method", "PATCH", f"repos/{self.repo}/issues/{issue_id}", "--input", "-"],
-            input=payload, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+        self._gh(
+            ["api", "--method", "PATCH", f"repos/{self.repo}/issues/{issue_id}", "--input", "-"],
+            input_text=payload,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip())
         return merged
 
     def set_milestone(self, issue_id, milestone):
@@ -710,13 +794,17 @@ class GitHubTrackerAdapter:
             "-F", f"issue_id={blocker_node}",
         ])
 
-    def snapshot(self):
-        return fetch_github_backlog(repo=self.repo)
+    def snapshot(self, priority_config=None):
+        eff_prio = priority_config if priority_config is not None else self.priority_config
+        return fetch_github_backlog(repo=self.repo, host=self.host, priority_config=eff_prio)
 
 
-def apply_triage_plan(proposal, context, adapter, authorized=False):
+def apply_triage_plan(proposal, context, adapter, authorized=False, workflow_config=None):
     """Apply triage operations idempotently with read-back and graph validation."""
-    plan = plan_triage_operations(proposal, context)
+    cfg = _effective_config(workflow_config)
+    prio_cfg = cfg["priorities"]
+    eff_phase_order = context.get("phase_order") or (cfg["phase_order"] if workflow_config is not None else None)
+    plan = plan_triage_operations(proposal, context, workflow_config=workflow_config)
     if not plan["valid"]:
         return {"status": "INVALID", "errors": plan["errors"], "completed_ops": []}
     if plan["status"] == "SKIPPED_ALREADY_FIXED":
@@ -770,11 +858,14 @@ def apply_triage_plan(proposal, context, adapter, authorized=False):
         readback = adapter.get_issue(target_id)
         if not readback:
             raise RuntimeError(f"Read-back failed for issue #{target_id}")
-        desired_labels = set(_desired_labels(proposal))
+        desired_labels = set(_desired_labels(proposal, workflow_config=workflow_config))
         if not desired_labels.issubset(set(readback.get("labels", []))):
             raise RuntimeError("Read-back label verification failed.")
-        snap = adapter.snapshot()
-        graph = analyze_backlog(snap, phase_order=context.get("phase_order"))
+        try:
+            snap = adapter.snapshot(priority_config=prio_cfg)
+        except TypeError:
+            snap = adapter.snapshot()
+        graph = analyze_backlog(snap, phase_order=eff_phase_order, priority_config=prio_cfg)
         if graph["status"] != "OK":
             raise RuntimeError(f"Post-write graph validation failed: {graph['status']}")
         return {
@@ -793,19 +884,49 @@ def apply_triage_plan(proposal, context, adapter, authorized=False):
         }
 
 
-def fetch_github_triage_context(repo=None, phase_order=None, runner=None):
-    """Read-only context loader from GitHub (default branch commits, merged PRs, milestones, backlog)."""
+def fetch_github_triage_context(
+    repo=None,
+    phase_order=None,
+    runner=None,
+    host=None,
+    allowed_hosts=None,
+    repo_root=None,
+    priority_config=None,
+):
+    """Read-only context loader from GitHub/GHES (default branch commits, merged PRs, milestones, backlog)."""
+    effective_host = validate_hostname(host, "host") if host else None
     if repo is None:
-        repo = detect_github_repo()
-    backlog = fetch_github_backlog(repo=repo, phase_order=phase_order, runner=runner)
+        effective_hosts = list(allowed_hosts or DEFAULT_GITHUB_HOSTS)
+        if effective_host and effective_host not in effective_hosts:
+            effective_hosts.append(effective_host)
+        remote_info = detect_github_remote(repo_root=repo_root, allowed_hosts=effective_hosts)
+        repo = remote_info["repo"]
+        if effective_host is None:
+            effective_host = remote_info["host"]
+    backlog = fetch_github_backlog(
+        repo=repo,
+        phase_order=phase_order,
+        runner=runner,
+        host=effective_host,
+        allowed_hosts=allowed_hosts,
+        repo_root=repo_root,
+        priority_config=priority_config,
+    )
 
     def _gh_json(endpoint):
+        cmd = ["gh", "api"]
+        env = dict(os.environ)
+        if effective_host and effective_host != "github.com":
+            cmd.extend(["--hostname", effective_host])
+            env["GH_HOST"] = effective_host
+        cmd.append(endpoint)
         proc = subprocess.run(
-            ["gh", "api", endpoint],
+            cmd,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            env=env,
         )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"gh api {endpoint} failed")
@@ -827,6 +948,7 @@ def fetch_github_triage_context(repo=None, phase_order=None, runner=None):
     ]
     return {
         "repo": repo,
+        "host": effective_host,
         "phase_order": phase_order,
         "backlog": backlog,
         "issues": backlog["issues"],
