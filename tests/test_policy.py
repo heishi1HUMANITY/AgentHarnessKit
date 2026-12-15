@@ -1,6 +1,7 @@
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -500,7 +501,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(installed_cfg["scope"], "acme-org/web-app")
         self.assertEqual(installed_cfg["policy_digest"], plan_obj["policy_digest"])
 
-        run_env = {"PYTHONPATH": str(proj), "PYTHONDONTWRITEBYTECODE": "1"}
+        run_env = dict(os.environ, PYTHONPATH=str(proj), PYTHONDONTWRITEBYTECODE="1")
         # verify.py with --require-org-policy but no --org-policy fails closed (exit 2 NOT_RUN)
         v_missing_org = subprocess.run(
             [sys.executable, "-X", "utf8", str(proj / ".agent-harness/verify.py"), "--policy", str(ov_valid_path), "--require-org-policy"],
@@ -510,7 +511,7 @@ class PolicyTests(unittest.TestCase):
             encoding="utf-8",
             errors="replace",
         )
-        self.assertEqual(v_missing_org.returncode, 2)
+        self.assertEqual(v_missing_org.returncode, 2, (v_missing_org.stdout, v_missing_org.stderr))
         self.assertEqual(json.loads(v_missing_org.stdout)["status"], "NOT_RUN")
 
         # verify.py omitting --org-policy fails policy_digest binding (exit 2)
@@ -522,7 +523,7 @@ class PolicyTests(unittest.TestCase):
             encoding="utf-8",
             errors="replace",
         )
-        self.assertEqual(v_no_org.returncode, 2)
+        self.assertEqual(v_no_org.returncode, 2, (v_no_org.stdout, v_no_org.stderr))
 
         # verify.py with both --org-policy and --policy passes unchanged installed checks and emits combined policy_sha256 + policy_digest
         v_ok = subprocess.run(
@@ -602,7 +603,7 @@ class PolicyTests(unittest.TestCase):
         mut_cfg["checks"][0]["argv"] = [
             "{python}",
             "-c",
-            f"from pathlib import Path; p = Path({str(mut_org)!r}); p.write_text(p.read_text(encoding='utf-8') + ' ', encoding='utf-8')",
+            f"from pathlib import Path; p = Path({str(mut_org)!r}); p.write_text(p.read_text(encoding='utf-8') + ' ', encoding='utf-8'); print('1 passed in 0.01s')",
         ]
         (proj / ".agent-harness/checks.json").write_text(json.dumps(mut_cfg, indent=2) + "\n", encoding="utf-8")
         v_mut = subprocess.run(
