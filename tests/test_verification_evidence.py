@@ -1,3 +1,4 @@
+import importlib
 import importlib.util
 import json
 import os
@@ -9,7 +10,7 @@ import sys
 from tempfile import mkdtemp
 import unittest
 
-from tools.lifecycle import derive_adoption_state
+from tools.lifecycle import compute_workspace_evidence, derive_adoption_state
 from tools.review_gate import evaluate_command_test_result, parse_command_test_output
 
 KIT = Path(__file__).resolve().parents[1]
@@ -399,3 +400,171 @@ class VerificationEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr.decode("cp1252", errors="replace"))
         self.assertIn(b"+++ .agent-harness/verify.py", proc.stdout)
+
+    def test_snapshot_parity_nested_untracked_gitlink_junit_and_midrun_workspace_drift(self):
+        # Load templates/verify.py helper directly to verify byte-for-byte snapshot parity with tools/lifecycle.py
+        sys.path.insert(0, str(KIT / "templates"))
+        try:
+            vmod = importlib.import_module("verify")
+            importlib.reload(vmod)
+
+            # 1. Non-Git target: nested files, transient caches, declared JUnit report_path vs non-JUnit command report_path
+            ng_root, ng_gate = self._make_target()
+            (ng_root / "src/nested").mkdir(parents=True)
+            (ng_root / "src/nested/app.js").write_text("export const x = 1;\n", encoding="utf-8")
+            (ng_root / "build").mkdir()
+            (ng_root / "build/junit.xml").write_text("<testsuite/>", encoding="utf-8")
+            (ng_root / "notes.xml").write_text("important input\n", encoding="utf-8")
+            (ng_root / "src/__pycache__").mkdir()
+            (ng_root / "src/__pycache__/app.cpython-312.pyc").write_bytes(b"\x00pyc")
+            try:
+                os.symlink("app.js", ng_root / "src/nested/link.js")
+            except OSError:
+                pass
+
+            ng_cfg = {
+                "version": 2,
+                "checks": [
+                    {
+                        "id": "unit",
+                        "kind": "junit",
+                        "report_path": "build/junit.xml",
+                        "argv": ["{python}", "run_junit.py"],
+                    },
+                    {
+                        "id": "cmd-with-rp",
+                        "kind": "command",
+                        "report_path": "notes.xml",
+                        "argv": ["{python}", "-c", "print('ok')"],
+                    },
+                ],
+            }
+            ng_raw = json.dumps(ng_cfg).encode("utf-8")
+            (ng_gate / "checks.json").write_bytes(ng_raw)
+            (ng_root / "run_junit.py").write_text(
+                "from pathlib import Path\n"
+                "Path('build/junit.xml').write_text('<testsuite><testcase classname=\"A\" name=\"t1\"/></testsuite>', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+
+            v_reports = vmod._declared_junit_reports(ng_root, ng_cfg["checks"])
+            self.assertEqual(v_reports, {"build/junit.xml"})
+            self.assertNotIn("notes.xml", v_reports)
+
+            v_ev = vmod._collect_workspace_evidence(ng_root, ng_raw, declared_reports=v_reports)
+            l_ev = compute_workspace_evidence(ng_root, ng_raw, checks=ng_cfg["checks"])
+            self.assertEqual(v_ev, l_ev)
+
+            # Updating declared build/junit.xml does NOT change snapshot; updating notes.xml (command check) DOES
+            (ng_root / "build/junit.xml").write_text("<testsuite><testcase classname='B' name='t2'/></testsuite>", encoding="utf-8")
+            self.assertEqual(compute_workspace_evidence(ng_root, ng_raw, checks=ng_cfg["checks"]), l_ev)
+            (ng_root / "notes.xml").write_text("changed input\n", encoding="utf-8")
+            self.assertNotEqual(compute_workspace_evidence(ng_root, ng_raw, checks=ng_cfg["checks"])[2], l_ev[2])
+
+            # Running real verify.py passes cleanly despite rewriting declared build/junit.xml
+            ng_rec = self._run_verify(ng_root, code=0)
+            self.assertEqual(ng_rec["status"], "PASS")
+            self.assertEqual(derive_adoption_state(ng_root, receipt=ng_rec)["state"], "READY")
+
+            # Check mutating an undeclared workspace file mid-run MUST downgrade to PARTIAL (exit 2)
+            drift_cfg = {
+                "version": 2,
+                "checks": [
+                    {
+                        "id": "mutator",
+                        "kind": "command",
+                        "argv": ["{python}", "-c", "from pathlib import Path; Path('src/nested/app.js').write_text('mutated\\n', encoding='utf-8')"],
+                    }
+                ],
+            }
+            (ng_gate / "checks.json").write_text(json.dumps(drift_cfg), encoding="utf-8")
+            drift_rec = self._run_verify(ng_root, code=2)
+            self.assertEqual(drift_rec["status"], "PARTIAL")
+            self.assertIn("changed", drift_rec.get("reason", ""))
+
+            # 2. Git target parity: clean, ignored .agent-harness still hashed, nested gitlink/submodule dir, JUnit stays clean
+            g_root, g_gate = self._make_target()
+            (g_root / ".gitignore").write_text(".agent-harness/\nignored.log\n", encoding="utf-8")
+            (g_root / "test").mkdir()
+            (g_root / "test/app.test.js").write_text("console.log('v1');\n", encoding="utf-8")
+            # Create a nested git repo inside subrepo/ to test S_ISDIR handling in git ls-files
+            sub = g_root / "subrepo"
+            sub.mkdir()
+            (sub / "inner.txt").write_text("inner\n", encoding="utf-8")
+            for args in (
+                ["git", "init", "-b", "main"],
+                ["git", "config", "user.email", "t@example.com"],
+                ["git", "config", "user.name", "Tester"],
+                ["git", "add", "inner.txt"],
+                ["git", "commit", "-m", "inner"],
+            ):
+                subprocess.run(args, cwd=str(sub), capture_output=True, check=True)
+
+            g_cfg = {
+                "version": 2,
+                "checks": [
+                    {
+                        "id": "unit",
+                        "kind": "junit",
+                        "report_path": "build/junit.xml",
+                        "argv": ["{python}", "emit_junit.py"],
+                    }
+                ],
+            }
+            g_raw = json.dumps(g_cfg).encode("utf-8")
+            (g_gate / "checks.json").write_bytes(g_raw)
+            (g_root / "emit_junit.py").write_text(
+                "from pathlib import Path\n"
+                "Path('build').mkdir(exist_ok=True)\n"
+                "Path('build/junit.xml').write_text('<testsuite><testcase classname=\"G\" name=\"t1\"/></testsuite>', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            for args in (
+                ["git", "init", "-b", "main"],
+                ["git", "config", "user.email", "t@example.com"],
+                ["git", "config", "user.name", "Tester"],
+                ["git", "add", ".gitignore", "test/app.test.js", "emit_junit.py"],
+                ["git", "commit", "-m", "root init"],
+            ):
+                subprocess.run(args, cwd=str(g_root), capture_output=True, check=True)
+
+            # Register subrepo as a gitlink entry in index
+            sub_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(sub), capture_output=True, text=True, check=True
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "update-index", "--add", "--cacheinfo", f"160000,{sub_sha},subrepo"],
+                cwd=str(g_root),
+                capture_output=True,
+                check=True,
+            )
+            subprocess.run(["git", "commit", "-m", "add gitlink"], cwd=str(g_root), capture_output=True, check=True)
+
+            # Ignored file changes do not perturb snapshot, while ignored .agent-harness/verify.py IS still hashed
+            (g_root / "ignored.log").write_text("noise 1\n", encoding="utf-8")
+            g_reports = vmod._declared_junit_reports(g_root, g_cfg["checks"])
+            ev1_v = vmod._collect_workspace_evidence(g_root, g_raw, declared_reports=g_reports)
+            ev1_l = compute_workspace_evidence(g_root, g_raw, checks=g_cfg["checks"])
+            self.assertEqual(ev1_v, ev1_l)
+            self.assertIsNotNone(ev1_l[0])
+            self.assertIs(ev1_l[1], False)
+
+            (g_root / "ignored.log").write_text("noise 2\n", encoding="utf-8")
+            self.assertEqual(compute_workspace_evidence(g_root, g_raw, checks=g_cfg["checks"]), ev1_l)
+
+            # Running verify.py creates untracked build/junit.xml yet keeps dirty=False and PASS!
+            g_rec = self._run_verify(g_root, code=0)
+            self.assertEqual(g_rec["status"], "PASS")
+            self.assertIs(g_rec["dirty"], False)
+            self.assertEqual(g_rec["input_snapshot_sha256"], ev1_l[2])
+            self.assertEqual(derive_adoption_state(g_root, receipt=g_rec)["state"], "READY")
+
+            # Mutating git-ignored .agent-harness/verify.py STILL changes snapshot and invalidates receipt
+            (g_gate / "verify.py").write_text("# modified\n", encoding="utf-8")
+            ev_mod = compute_workspace_evidence(g_root, g_raw, checks=g_cfg["checks"])
+            self.assertNotEqual(ev_mod[2], ev1_l[2])
+            st_mod = derive_adoption_state(g_root, receipt=g_rec)
+            self.assertEqual(st_mod["state"], "APPLIED")
+            self.assertIn("stale_receipt_snapshot_mismatch", st_mod["invalidation_reasons"])
+        finally:
+            sys.path.remove(str(KIT / "templates"))
