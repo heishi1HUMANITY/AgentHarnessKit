@@ -7,6 +7,7 @@
   "properties": {
     "version": {"type": "integer", "enum": [1, 2]},
     "scope": {"type": ["string", "null"]},
+    "policy_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
     "checks": {
       "type": "array",
       "description": "IDs must be unique. Empty configurations are not runnable.",

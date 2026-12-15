@@ -1,5 +1,6 @@
 """Run the reviewed local checks. Print one receipt to stdout, progress to stderr."""
 import argparse
+import datetime
 import hashlib
 import io
 import json
@@ -16,6 +17,18 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 
 _PROTECTED_PATHS = frozenset({".agent-harness/checks.json", ".agent-harness/verify.py"})
+_EVIDENCE_RANK = {"command": 1, "junit": 2}
+_SKIP_RANK = {"allow_partial": 1, "forbid": 2}
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_TEAM_POLICY_TOP = frozenset({
+    "version", "scope", "owner", "review_required", "mandatory_checks", "remove_checks", "exceptions",
+})
+_TEAM_POLICY_CHECK = frozenset({"id", "min_evidence", "skip_policy"})
+_TEAM_POLICY_EXC = frozenset({
+    "id", "check_id", "reason", "approved_by", "expires_on", "allow_min_evidence", "allow_skip_policy",
+})
+_LEGACY_POLICY_TOP = frozenset({"version", "mandatory_ids", "expected_scope", "default_skip_policy"})
 _TRANSIENT_CACHE_DIRS = frozenset({
     "__pycache__",
     ".pytest_cache",
@@ -37,6 +50,20 @@ def unique_fields(pairs):
     return fields
 
 
+def _canonical_sha256(obj):
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _parse_iso_date(value, label="date"):
+    if not isinstance(value, str) or not _ISO_DATE_RE.fullmatch(value):
+        raise ValueError(f"Invalid {label} date: {value!r}")
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError as err:
+        raise ValueError(f"Invalid {label} date: {value!r}") from err
+
+
 def load_checks(raw):
     data = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(data, dict) or not {"version", "checks"}.issubset(data.keys()):
@@ -46,11 +73,14 @@ def load_checks(raw):
         raise ValueError("expected version 1 or 2")
     if version == 1 and set(data.keys()) != {"version", "checks"}:
         raise ValueError("v1 checks.json allows only version and checks")
-    if version == 2 and not set(data.keys()).issubset({"version", "scope", "checks"}):
+    if version == 2 and not set(data.keys()).issubset({"version", "scope", "policy_digest", "checks"}):
         raise ValueError("unexpected top-level field in v2 checks.json")
     scope = data.get("scope")
     if scope is not None and not isinstance(scope, str):
         raise ValueError("scope must be a string or null")
+    policy_digest = data.get("policy_digest")
+    if policy_digest is not None and (not isinstance(policy_digest, str) or not _SHA256_RE.fullmatch(policy_digest)):
+        raise ValueError("policy_digest must be a 64-char hex string or null")
     checks = data["checks"]
     if not isinstance(checks, list):
         raise ValueError("expected an array of checks")
@@ -82,19 +112,172 @@ def load_checks(raw):
             raise ValueError("skip_policy must be 'forbid' or 'allow_partial'")
         if "require_executed_tests" in check and type(check["require_executed_tests"]) is not bool:
             raise ValueError("require_executed_tests must be a boolean")
-    return scope, checks
+    return scope, policy_digest, checks
 
 
-def load_policy(raw):
-    data = json.loads(raw, object_pairs_hook=unique_fields)
-    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("mandatory_ids"), list):
+def load_policy(raw, as_of=None):
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    data = json.loads(text, object_pairs_hook=unique_fields)
+    if not isinstance(data, dict):
         raise ValueError("invalid policy JSON")
-    if not all(isinstance(i, str) and i.strip() for i in data["mandatory_ids"]):
-        raise ValueError("policy mandatory_ids must be non-empty strings")
+    has_team = "mandatory_checks" in data
+    has_legacy = "mandatory_ids" in data
+    if has_team and has_legacy:
+        raise ValueError("policy cannot mix mandatory_checks and legacy mandatory_ids")
+    if not has_team and not has_legacy:
+        raise ValueError("invalid policy JSON")
+
+    if has_team:
+        unknown = sorted(set(data.keys()) - _TEAM_POLICY_TOP)
+        if unknown:
+            raise ValueError(f"Unknown policy field(s): {unknown}")
+        if type(data.get("version")) is not int or data["version"] != 1:
+            raise ValueError("Policy version must be integer 1.")
+        for req in ("scope", "owner"):
+            if not isinstance(data.get(req), str) or not data[req].strip():
+                raise ValueError(f"Policy '{req}' must be a non-empty string.")
+        if "review_required" in data and type(data["review_required"]) is not bool:
+            raise ValueError("Policy 'review_required' must be a boolean.")
+        checks = data.get("mandatory_checks")
+        if not isinstance(checks, list):
+            raise ValueError("Policy 'mandatory_checks' must be a list.")
+        seen_checks = set()
+        merged_checks = {}
+        for item in checks:
+            if not isinstance(item, dict):
+                raise ValueError("Each mandatory check must be an object.")
+            if not {"id", "min_evidence"}.issubset(item.keys()) or set(item.keys()) - _TEAM_POLICY_CHECK:
+                raise ValueError(f"Invalid mandatory check fields: {item!r}")
+            cid = item["id"]
+            if not isinstance(cid, str) or not cid.strip() or cid in seen_checks:
+                raise ValueError(f"Duplicate or empty check id: {cid!r}")
+            seen_checks.add(cid)
+            if item["min_evidence"] not in _EVIDENCE_RANK:
+                raise ValueError(f"Invalid min_evidence: {item['min_evidence']!r}")
+            sp = item.get("skip_policy", "forbid")
+            if sp not in _SKIP_RANK:
+                raise ValueError(f"Invalid skip_policy: {sp!r}")
+            merged_checks[cid] = {"id": cid, "min_evidence": item["min_evidence"], "skip_policy": sp}
+
+        remove_checks = data.get("remove_checks", [])
+        if not isinstance(remove_checks, list) or not all(isinstance(x, str) and x.strip() for x in remove_checks):
+            raise ValueError("remove_checks must be a list of non-empty strings.")
+
+        today = _parse_iso_date(as_of, "as_of") if as_of is not None else datetime.date.today()
+        exceptions = data.get("exceptions", [])
+        if not isinstance(exceptions, list):
+            raise ValueError("exceptions must be a list.")
+        seen_exc = set()
+        active_exceptions = []
+        for exc in exceptions:
+            if not isinstance(exc, dict):
+                raise ValueError("Each exception must be an object.")
+            req_exc = {"id", "check_id", "reason", "approved_by", "expires_on"}
+            if not req_exc.issubset(exc.keys()) or set(exc.keys()) - _TEAM_POLICY_EXC:
+                raise ValueError(f"Invalid exception fields: {exc!r}")
+            eid = exc["id"]
+            if not isinstance(eid, str) or not eid.strip() or eid in seen_exc:
+                raise ValueError(f"Duplicate or empty exception id: {eid!r}")
+            seen_exc.add(eid)
+            for sfield in ("check_id", "reason", "approved_by"):
+                if not isinstance(exc[sfield], str) or not exc[sfield].strip():
+                    raise ValueError(f"Exception '{sfield}' must be non-empty.")
+            exp_date = _parse_iso_date(exc["expires_on"], "expires_on")
+            if "allow_min_evidence" in exc and exc["allow_min_evidence"] not in _EVIDENCE_RANK:
+                raise ValueError("Invalid allow_min_evidence.")
+            if "allow_skip_policy" in exc and exc["allow_skip_policy"] not in _SKIP_RANK:
+                raise ValueError("Invalid allow_skip_policy.")
+            if exp_date < today:
+                raise ValueError(f"expired_exception: {eid} expired on {exc['expires_on']}.")
+            active_exceptions.append(dict(exc))
+
+        exc_bindings = []
+        for exc in sorted(active_exceptions, key=lambda x: (x["id"], x["check_id"])):
+            binding = {
+                "id": exc["id"],
+                "check_id": exc["check_id"],
+                "approved_by": exc["approved_by"],
+                "expires_on": exc["expires_on"],
+            }
+            if "allow_min_evidence" in exc:
+                binding["allow_min_evidence"] = exc["allow_min_evidence"]
+            if "allow_skip_policy" in exc:
+                binding["allow_skip_policy"] = exc["allow_skip_policy"]
+            exc_bindings.append(binding)
+
+        effective = {
+            "version": 1,
+            "scope": data["scope"].strip(),
+            "owner": data["owner"].strip(),
+            "review_required": bool(data.get("review_required", False)),
+            "mandatory_checks": [merged_checks[k] for k in sorted(merged_checks)],
+            "active_exceptions": exc_bindings,
+        }
+        policy_digest = _canonical_sha256(effective)
+
+        exc_by_check = {}
+        for exc in active_exceptions:
+            exc_by_check.setdefault(exc["check_id"], []).append(exc)
+        eff_reqs = {}
+        for req in effective["mandatory_checks"]:
+            cid = req["id"]
+            eff_ev = req["min_evidence"]
+            eff_sp = req["skip_policy"]
+            for exc in exc_by_check.get(cid, []):
+                allow_ev = exc.get("allow_min_evidence")
+                if allow_ev in _EVIDENCE_RANK and _EVIDENCE_RANK[allow_ev] < _EVIDENCE_RANK[eff_ev]:
+                    eff_ev = allow_ev
+                allow_sp = exc.get("allow_skip_policy")
+                if allow_sp in _SKIP_RANK and _SKIP_RANK[allow_sp] < _SKIP_RANK[eff_sp]:
+                    eff_sp = allow_sp
+            eff_reqs[cid] = {"id": cid, "min_evidence": eff_ev, "skip_policy": eff_sp}
+
+        return {
+            "format": "team_policy",
+            "policy_digest": policy_digest,
+            "expected_scope": effective["scope"],
+            "default_skip_policy": "forbid",
+            "review_required": effective["review_required"],
+            "mandatory_checks": eff_reqs,
+            "active_exceptions": active_exceptions,
+        }
+
+    # Deprecated legacy verify-policy format (mandatory_ids)
+    unknown = sorted(set(data.keys()) - _LEGACY_POLICY_TOP)
+    if unknown:
+        raise ValueError(f"Unknown legacy policy field(s): {unknown}")
+    if type(data.get("version")) is not int or data["version"] != 1:
+        raise ValueError("invalid policy JSON")
+    mids = data.get("mandatory_ids")
+    if not isinstance(mids, list):
+        raise ValueError("invalid policy JSON")
+    seen_mids = set()
+    for mid in mids:
+        if not isinstance(mid, str) or not mid.strip() or mid in seen_mids:
+            raise ValueError("policy mandatory_ids must be unique non-empty strings")
+        seen_mids.add(mid)
+    expected_scope = data.get("expected_scope")
+    if expected_scope is not None and (not isinstance(expected_scope, str) or not expected_scope.strip()):
+        raise ValueError("policy expected_scope must be a non-empty string or null")
     default_sp = data.get("default_skip_policy", "forbid")
     if default_sp not in ("forbid", "allow_partial"):
         raise ValueError("policy default_skip_policy must be 'forbid' or 'allow_partial'")
-    return data
+    print(
+        "[verify] deprecated legacy verify-policy format detected; migrate to team-policy.schema.json (mandatory_checks).",
+        file=sys.stderr,
+    )
+    return {
+        "format": "legacy_verify_policy",
+        "policy_digest": None,
+        "expected_scope": expected_scope.strip() if expected_scope is not None else None,
+        "default_skip_policy": default_sp,
+        "review_required": False,
+        "mandatory_checks": {
+            mid: {"id": mid, "min_evidence": "command", "skip_policy": default_sp}
+            for mid in mids
+        },
+        "active_exceptions": [],
+    }
 
 
 def _is_transient_cache(rel_posix):
@@ -1161,20 +1344,23 @@ def main(cli_args=None):
         "dirty": None,
         "input_snapshot_sha256": hashlib.sha256(b"").hexdigest(),
         "config_sha256": None,
+        "policy_digest": None,
         "policy_sha256": None,
         "status": "NOT_RUN",
         "results": [],
         "missing_mandatory_ids": [],
+        "policy_violations": [],
         "scope_mismatch": False,
     }
     raw = b""
     policy_raw = None
     policy = None
+    cfg_policy_digest = None
     declared_reports = set()
     try:
         raw = (HERE / "checks.json").read_bytes()
         report["config_sha256"] = hashlib.sha256(raw).hexdigest()
-        scope, checks = load_checks(raw)
+        scope, cfg_policy_digest, checks = load_checks(raw)
         if not checks:
             raise ValueError("no checks configured")
         declared_reports = _declared_junit_reports(ROOT, checks)
@@ -1191,6 +1377,12 @@ def main(cli_args=None):
             policy_raw = args.policy.read_bytes()
             report["policy_sha256"] = hashlib.sha256(policy_raw).hexdigest()
             policy = load_policy(policy_raw)
+            report["policy_digest"] = policy["policy_digest"]
+        if cfg_policy_digest is not None:
+            if policy is None:
+                raise ValueError("checks.json requires --policy matching policy_digest")
+            if policy["policy_digest"] != cfg_policy_digest:
+                raise ValueError("policy_digest mismatch between checks.json and --policy")
     except (OSError, ValueError) as error:
         err_head, err_dirty, err_snapshot = _collect_workspace_evidence(
             ROOT,
@@ -1202,14 +1394,32 @@ def main(cli_args=None):
         report["dirty"] = err_dirty
         report["input_snapshot_sha256"] = err_snapshot
         print(error, file=sys.stderr)
-        report["reason"] = "missing, empty or invalid checks.json or policy"
+        report["reason"] = f"missing, empty or invalid checks.json or policy: {error}"
         print(json.dumps(report))
         return 2
 
     default_skip_policy = policy.get("default_skip_policy", "forbid") if policy else "forbid"
+    policy_checks = policy.get("mandatory_checks", {}) if policy else {}
+    policy_violations = []
+    violated_ids = set()
     for check in checks:
         key = check["id"]
         kind = check.get("kind", "command")
+        req = policy_checks.get(key)
+        raw_sp = check.get("skip_policy")
+        if req is not None:
+            if _EVIDENCE_RANK.get(kind, 0) < _EVIDENCE_RANK[req["min_evidence"]]:
+                policy_violations.append(f"weak_evidence:{key} requires {req['min_evidence']}, got {kind}")
+                violated_ids.add(key)
+            if raw_sp is not None and _SKIP_RANK.get(raw_sp, 0) < _SKIP_RANK[req["skip_policy"]]:
+                policy_violations.append(f"weak_skip_policy:{key} requires {req['skip_policy']}, got {raw_sp}")
+                violated_ids.add(key)
+                effective_sp = req["skip_policy"]
+            else:
+                effective_sp = raw_sp if raw_sp is not None else req["skip_policy"]
+        else:
+            effective_sp = default_skip_policy if raw_sp is None else raw_sp
+
         print(f"[verify] {key}", file=sys.stderr, flush=True)
         argv = _resolve_argv(check["argv"])
         pre_sig = None
@@ -1241,21 +1451,17 @@ def main(cli_args=None):
             else:
                 proc = subprocess.run(argv, cwd=ROOT, stdout=sys.stderr, stdin=subprocess.DEVNULL)
             if require_tests:
-                raw_sp = check.get("skip_policy")
-                sp = default_skip_policy if raw_sp is None else raw_sp
                 ev = _evaluate_command_test_result(
                     proc.returncode,
                     combined_output,
-                    skip_policy=sp,
+                    skip_policy=effective_sp,
                     require_executed_tests=True,
                 )
                 row = {"id": key, "kind": kind, "exit": proc.returncode, **ev}
             elif proc.returncode != 0:
                 row = {"id": key, "kind": kind, "status": "FAIL", "exit": proc.returncode}
             elif kind == "junit":
-                raw_sp = check.get("skip_policy")
-                sp = default_skip_policy if raw_sp is None else raw_sp
-                j_res = _inspect_junit(report_path, pre_sig, sp)
+                j_res = _inspect_junit(report_path, pre_sig, effective_sp)
                 row = {"id": key, "kind": kind, "exit": proc.returncode, **j_res}
             else:
                 row = {"id": key, "kind": kind, "status": "PASS", "exit": proc.returncode}
@@ -1267,8 +1473,13 @@ def main(cli_args=None):
         report["results"].append(row)
 
     if policy:
-        passed_ids = {r["id"] for r in report["results"] if r["status"] == "PASS"}
-        report["missing_mandatory_ids"] = sorted(set(policy["mandatory_ids"]) - passed_ids)
+        satisfied_ids = {
+            r["id"]
+            for r in report["results"]
+            if r["status"] == "PASS" and r["id"] not in violated_ids
+        }
+        report["missing_mandatory_ids"] = sorted(set(policy_checks.keys()) - satisfied_ids)
+        report["policy_violations"] = sorted(policy_violations)
         exp_scope = policy.get("expected_scope")
         if exp_scope is not None and scope != exp_scope:
             report["scope_mismatch"] = True
@@ -1292,7 +1503,7 @@ def main(cli_args=None):
     if not stable:
         report["reason"] = "workspace inputs, checks.json, or policy changed or became unavailable during the run"
 
-    if "FAIL" in outcomes or report["scope_mismatch"]:
+    if "FAIL" in outcomes or report["scope_mismatch"] or report["policy_violations"]:
         report["status"] = "FAIL"
     elif "NOT_RUN" in outcomes or not stable or report["missing_mandatory_ids"]:
         report["status"] = "PARTIAL"

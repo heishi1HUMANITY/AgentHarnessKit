@@ -6,7 +6,7 @@ Store a reviewed policy in the organization's own workspace (see synthetic JSON 
 
 - **Precedence**: `kit_defaults -> org_baseline -> project_overlay`. A project cannot delete an organization mandatory check or weaken `junit` / `forbid` without an active, non-expired exception approved by the baseline owner.
 - **Exception expiry**: Every exception requires `expires_on` (`YYYY-MM-DD`); expired exceptions fail verification immediately.
-- **Changing requirements**: Update the policy via independent review; `effective_policy_digest` binds the policy to both `plan` and verification results.
+- **Changing requirements**: Update the policy via independent review; the same team policy JSON is passed to `plan --policy`, `apply --policy`, `.agent-harness/verify.py --policy`, and `status --policy`, binding `effective_policy_digest` across the plan, installed `checks.json`, receipt, and readiness evaluation. Installed standalone gates migrating from the deprecated [verify-policy.schema.json](../schemas/verify-policy.schema.json) format (`mandatory_ids`) can convert to `mandatory_checks` and bind their existing gate via `upgrade-plan --policy` and `upgrade --policy --apply`.
 
 ## Checkout service
 

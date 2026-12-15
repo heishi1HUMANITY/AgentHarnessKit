@@ -10,6 +10,7 @@ from tempfile import mkdtemp
 import unittest
 
 from tools.kit import inspect_root
+from tools.policy import resolve_effective_policy
 from tools.lifecycle import (
     compute_target_fingerprint,
     compute_workspace_evidence,
@@ -229,7 +230,7 @@ class LifecycleTests(unittest.TestCase):
         # Bounded invariant explorer passes on real implementation
         inv = explore_lifecycle_invariants()
         self.assertTrue(inv["passed"], inv["violations"])
-        self.assertGreaterEqual(inv["checked_cases"], 13)
+        self.assertGreaterEqual(inv["checked_cases"], 16)
 
         # Intentionally weakened transition functions are caught by invariant explorer
         def weakened_scaffold(target_root, **kwargs):
@@ -251,6 +252,28 @@ class LifecycleTests(unittest.TestCase):
         caught_bundle = explore_lifecycle_invariants(derive_fn=weakened_bundle)
         self.assertFalse(caught_bundle["passed"])
         self.assertTrue(caught_bundle["violations"])
+
+        def weakened_policy_omission(target_root, **kwargs):
+            res = derive_adoption_state(target_root, **kwargs)
+            if "missing_required_policy" in res.get("invalidation_reasons", []):
+                res["state"] = "READY"
+            return res
+
+        caught_pol = explore_lifecycle_invariants(derive_fn=weakened_policy_omission)
+        self.assertFalse(caught_pol["passed"])
+        self.assertTrue(caught_pol["violations"])
+
+        # v1 checks.json with scope or policy_digest is rejected as invalid_checks_json
+        v1_bad = self._make_node_project()
+        (v1_bad / ".agent-harness").mkdir()
+        (v1_bad / ".agent-harness/verify.py").write_text("# stub\n", encoding="utf-8")
+        (v1_bad / ".agent-harness/checks.json").write_text(
+            json.dumps({"version": 1, "scope": "illegal-in-v1", "checks": [{"id": "node-test", "argv": ["npm", "test"]}]}),
+            encoding="utf-8",
+        )
+        st_v1_bad = derive_adoption_state(v1_bad)
+        self.assertTrue(st_v1_bad["incomplete_install"])
+        self.assertIn("invalid_checks_json", st_v1_bad["invalidation_reasons"])
 
     def _assert_matches_lifecycle_schema(self, payload, schema):
         props = schema["properties"]
@@ -744,13 +767,23 @@ class LifecycleTests(unittest.TestCase):
         _git(root, "commit", "-m", "commit harness")
 
         plan_obj = json.loads(plan_path.read_text(encoding="utf-8"))
-        rec = invoke_verify(root, "--policy", gate_pol, code=0, env={"PYTHONPATH": str(root)})
+        # Omitting --policy or substituting a legacy/different policy on a policy-bound checks.json fails closed
+        rec_no_pol = invoke_verify(root, code=2, env={"PYTHONPATH": str(root)})
+        self.assertEqual(rec_no_pol["status"], "NOT_RUN")
+        rec_legacy_sub = invoke_verify(root, "--policy", gate_pol, code=2, env={"PYTHONPATH": str(root)})
+        self.assertEqual(rec_legacy_sub["status"], "NOT_RUN")
+
+        # Same reconciled team policy passes verify.py and emits matching policy_digest alongside distinct raw policy_sha256
+        rec = invoke_verify(root, "--policy", team_pol, code=0, env={"PYTHONPATH": str(root)})
         rec_path = outside / "rec.json"
         rec_path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+        self.assertEqual(rec["policy_digest"], plan_obj["policy_digest"])
         self.assertNotEqual(plan_obj["policy_digest"], rec["policy_sha256"])
 
-        def _status_with(approval_obj, *, with_plan=True, with_policy=None):
-            args = ["status", root, "--receipt", rec_path, "--require-approval"]
+        def _status_with(approval_obj, *, with_plan=True, with_policy=team_pol, require_flag=True):
+            args = ["status", root, "--receipt", rec_path]
+            if require_flag:
+                args.append("--require-approval")
             if with_plan:
                 args.extend(["--plan", plan_path])
             if with_policy is not None:
@@ -761,8 +794,16 @@ class LifecycleTests(unittest.TestCase):
                 args.extend(["--approval", ap])
             return json.loads(invoke_kit(*args).stdout)
 
-        # 1. Missing approval -> VERIFIED
-        st = _status_with(None)
+        # 0. Omitting --policy on a policy-bound plan/gate fails closed (missing_required_policy)
+        st_omit_pol = _status_with(
+            {"approved": True, "plan_digest": plan_obj["plan_digest"], "receipt_run_id": rec["run"]},
+            with_policy=None,
+        )
+        self.assertEqual(st_omit_pol["state"], "ASSESSED")
+        self.assertIn("missing_required_policy", st_omit_pol["invalidation_reasons"])
+
+        # 1. Missing approval -> VERIFIED (enforced even without --require-approval flag because review_required=true)
+        st = _status_with(None, require_flag=False)
         self.assertEqual(st["state"], "VERIFIED")
         self.assertIn("missing_policy_approval", st["invalidation_reasons"])
 
@@ -830,8 +871,16 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(st_full["invalidation_reasons"], [])
 
         # 8. Extra FAIL row alongside passing required check ID + bool tests_executed rejected
+        eff_pol, eff_dig, eff_excs = resolve_effective_policy(team_pol.read_bytes())
         bad_extra_row = dict(rec, results=[{"id": "pytest", "status": "PASS"}, {"id": "extra", "status": "FAIL"}])
-        st_extra = derive_adoption_state(root, plan=plan_obj, receipt=bad_extra_row)
+        st_extra = derive_adoption_state(
+            root,
+            plan=plan_obj,
+            receipt=bad_extra_row,
+            effective_policy=eff_pol,
+            policy_digest=eff_dig,
+            active_exceptions=eff_excs,
+        )
         self.assertEqual(st_extra["state"], "APPLIED")
         self.assertIn("non_pass_result_entry", st_extra["invalidation_reasons"])
 
@@ -839,7 +888,14 @@ class LifecycleTests(unittest.TestCase):
             rec,
             results=[{"id": "pytest", "kind": "junit", "status": "PASS", "tests_executed": True}],
         )
-        st_bool = derive_adoption_state(root, plan=plan_obj, receipt=bad_bool_junit)
+        st_bool = derive_adoption_state(
+            root,
+            plan=plan_obj,
+            receipt=bad_bool_junit,
+            effective_policy=eff_pol,
+            policy_digest=eff_dig,
+            active_exceptions=eff_excs,
+        )
         self.assertEqual(st_bool["state"], "APPLIED")
         self.assertIn("junit_zero_executed_tests", st_bool["invalidation_reasons"])
 

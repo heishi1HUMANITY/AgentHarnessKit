@@ -1,6 +1,11 @@
 {
   "version": 1,
-  "mandatory_ids": ["php-lint", "node-build", "laravel-phpunit"],
-  "expected_scope": "laravel-fullstack",
-  "default_skip_policy": "forbid"
+  "scope": "laravel-fullstack",
+  "owner": "platform-engineering",
+  "review_required": true,
+  "mandatory_checks": [
+    {"id": "php-lint", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "node-build", "min_evidence": "command", "skip_policy": "forbid"},
+    {"id": "laravel-phpunit", "min_evidence": "junit", "skip_policy": "forbid"}
+  ]
 }
